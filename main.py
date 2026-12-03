@@ -45,6 +45,48 @@ def test_console():
 
 async def _gateway_submit(raw) -> None:
     comp = get_composition()
+    # 알림 없이 켜진 경우: nostart-<시각>에 arrivals/counts만 (11.1절 현장점검용)
+    if comp.receiver is None:
+        try:
+            import datetime as _dt
+            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            comp.open_run(f"nostart-{stamp}", 1, {"RunId": f"nostart-{stamp}", "Test": 1})
+        except Exception:
+            pass
+    # 4.4절 fast-path: opcua_json 신호 원형이면 정규화를 거치지 않고
+    # Headers+Body 그대로 시험1 엔진으로 넣는다 (헤더 유실 방지).
+    try:
+        doc = getattr(raw, "decoded", None)
+        if isinstance(doc, dict) and "Body" not in doc and "EquipmentId" in doc and "Node" in doc:
+            body = doc
+            headers = dict(getattr(raw, "headers", None) or {})
+            if body.get("RunId") and "run-id" not in headers and "X-Run-Id" not in headers:
+                headers["run-id"] = body["RunId"]
+            if comp.receiver is not None:
+                import datetime as _dt
+                ts = getattr(raw, "received_at_ms", 0) or 0
+                try:
+                    iso = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+                           + _dt.timedelta(milliseconds=int(ts))).isoformat(
+                        timespec="milliseconds").replace("+00:00", "Z")
+                except Exception:
+                    iso = None
+                comp.receiver.ingest_envelope(
+                    {"Headers": headers, "Body": body},
+                    protocol=str(getattr(raw, "protocol", "REST") or "REST").upper(),
+                    received_at=iso,
+                )
+                return
+        elif isinstance(doc, dict) and isinstance(doc.get("Body"), dict):
+            if comp.receiver is not None:
+                comp.receiver.ingest_envelope(
+                    {"Headers": dict(getattr(raw, "headers", None) or {}),
+                     "Body": doc["Body"]},
+                    protocol=str(getattr(raw, "protocol", "REST") or "REST").upper(),
+                )
+                return
+    except Exception:
+        pass
     ingress = comp.gateway_ingress
     if ingress is not None:
         await ingress.submit(raw)
@@ -64,4 +106,7 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8001")))
+    # 11.1절: 제어 127.0.0.1:8090이 기본. PORT가 있으면 그것을 쓴다.
+    _port = int(os.getenv("PORT", os.getenv("CONTROL_PORT", "8090")))
+    _host = os.getenv("HOST", "127.0.0.1")
+    uvicorn.run("main:app", host=_host, port=_port)

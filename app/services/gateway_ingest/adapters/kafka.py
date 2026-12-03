@@ -140,12 +140,51 @@ class KafkaIngestAdapter:
         except Exception:
             parts = list(routes.partitions)
         self.consumer.assign(parts)
-        seek = getattr(self.consumer, "seek_to_end", None)
-        if callable(seek):
+        # 4.1절: 시작 알림 때 partition 45개마다 끝 offset을 숫자로 조회하고
+        # 그 값으로 직접 할당 (consumer group 없이).
+        # OFFSET_END/AutoOffsetReset=latestだけでは Ready後に開始位置が決まり
+        # 開始状態信号を取りこぼすため、ここで明示的に end を問う。
+        try:
+            self._assign_at_end(parts)
+        except Exception:
+            seek = getattr(self.consumer, "seek_to_end", None)
+            if callable(seek):
+                try:
+                    seek(*parts)
+                except Exception:
+                    pass
+
+    def _assign_at_end(self, parts: Any) -> None:
+        """끝 offset 조회 후 직접 할당. 실패하면 예외 (상위에서 fallback)."""
+        consumer = self.consumer
+        # kafka-python: end_offsets / confluent: get_watermark_offsets
+        end_fn = getattr(consumer, "end_offsets", None)
+        if callable(end_fn):
             try:
-                seek(*parts)
+                ends = end_fn(parts)
+                seek_fn = getattr(consumer, "seek", None)
+                if callable(seek_fn) and isinstance(ends, dict):
+                    for tp, off in ends.items():
+                        try:
+                            seek_fn(tp, off)
+                        except Exception:
+                            continue
+                    return
             except Exception:
                 pass
+        wm_fn = getattr(consumer, "get_watermark_offsets", None)
+        if callable(wm_fn):
+            for tp in parts:
+                try:
+                    _low, high = wm_fn(tp, timeout=5.0)
+                    try:
+                        consumer.seek(tp, high)
+                    except Exception:
+                        continue
+                except Exception:
+                    continue
+            return
+        raise RuntimeError("end offset query not supported")
 
     async def handle_record(self, rec: Any) -> None:
         """Frame one record; isolate poison; let BackpressureFull propagate."""
@@ -182,6 +221,7 @@ class KafkaIngestAdapter:
             payload=payload,
             decoded=doc,
             protocol="kafka",
+            headers=dict(headers),
         )
         # BackpressureFull (if raised by submit) is NOT caught here;
         # the caller maps it to pause/resume.

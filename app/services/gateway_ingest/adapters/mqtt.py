@@ -111,6 +111,7 @@ class MqttIngestAdapter:
             received_at_ms=int(time.time() * 1000),
             payload=bytes(payload),
             protocol="mqtt",
+            headers=dict(properties),
         )
         try:
             await self._submit(raw)

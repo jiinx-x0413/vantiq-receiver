@@ -65,6 +65,8 @@ class RawGatewayMessage:
     # ingress service falls back to its own protocol when absent so
     # every point downstream carries a single attributable protocol.
     protocol: Optional[str] = field(default=None, repr=False, compare=False)
+    # 4.4절 헤더 보존: run-id / X-Run-Id, schema-dialect 등 원본 헤더.
+    headers: Optional[dict] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -56,8 +56,10 @@ class ReceiverComposition:
     def _forward_point(self, point: Any) -> None:
         """gateway 정규화 포인트 → 수신 입력큐 (opcua_json Body 재구성).
 
-        알려진 간극: X-Run-Id 헤더는 gateway가 전달하지 않아 현재 run으로
-        귀속된다. 현장(11.1절)에서는 헤더 전달까지 연결한다.
+        4.4절: run-id/Header 유실 금지. point가 run-id를 들고 있으면
+        그대로 Headers에 넣어 OtherRun 구분이 되게 한다.
+        온라인 정규화 경로의フォールバックであり、原形fast-pathは
+        main._gateway_submit が先に処理する.
         """
         if self.receiver is None:
             return
@@ -86,15 +88,23 @@ class ReceiverComposition:
             iso = str(ts)
         source = str(getattr(point, "source", "") or "").lower()
         protocol = {"kafka": "Kafka", "mqtt": "MQTT"}.get(source, "REST")
+        run_id = getattr(point, "run_id", None) or getattr(point, "runId", None)
+        headers: dict = {}
+        if run_id:
+            headers["run-id"] = str(run_id)
+        elif self.receiver is not None:
+            headers["run-id"] = self.receiver.run_id
         self.receiver.submit_bundle({
             "Protocol": protocol,
             "ReceivedAt": iso,
+            "Headers": headers,
             "Body": {
                 "MessageId": str(getattr(point, "message_id", "")
                                  or f"{equipment_id}:{signal_id}:{ts}"),
                 "EquipmentId": equipment_id,
                 "EquipmentType": str(getattr(point, "equipment_type", "") or ""),
-                "ProcessZone": "",
+                "ProcessZone": str(getattr(point, "process_zone", "") or ""),
+                "RunId": headers.get("run-id", getattr(self.receiver, "run_id", "")),
                 "Node": {
                     "SignalId": signal_id,
                     "Value": value,
@@ -164,11 +174,17 @@ class ReceiverComposition:
                  bar, line1, line2, bar, line3, line4, bar)
 
     # -- run 제어에서 호출 --
-    def open_run(self, run_id: str, test: int) -> Any:
+    def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
         from app.services.receiver2.service import ReceiverService
 
         results = "./results"
-        self.receiver = ReceiverService(results, run_id, test)
+        body = dict(body or {})
+        self.receiver = ReceiverService(
+            results, run_id, test,
+            t0=body.get("T0"), t_end=body.get("TEnd"),
+            manifest=body,
+            arrivals_every=int(body.get("ArrivalsEvery", 100) or 100),
+        )
         self.receiver.start()
         return self.receiver
 

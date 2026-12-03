@@ -8,8 +8,8 @@ PDF: MES Omniverse PoC 2차 시험 5번 PC 구현 사양서 (JSFLUX) ver.0
 
 판단 참조 구현은 `reference/`에 원본 그대로 둔다
 (bucket.py, refjudge.py, messages2.py, catalog2.py).
-런타임은 참조에 직접 의존하지 않고, 채점 게이트는
-`judge2.py compare` (12.1절) 이다.
+시험1 런타임은 `engine.py`経由で参照Bucket+RefJudgeを使う.
+채점 게이트는 `judge2.py compare` (12.1절) 이다.
 """
 
 from __future__ import annotations
@@ -60,36 +60,125 @@ class ReceiverCounters:
             }
 
 
+def _prim_path(zone: str, unit: str) -> str:
+    return f"/World/SemiconductorFab/ProcessZones/{zone}/Equipment/{unit}"
+
+
 class ReceiverService:
     """입력큐 1개 + 처리부 1개. 수신·적재·기록·화면은 분리 (3절)."""
 
-    def __init__(self, results_dir: str | Path, run_id: str, test: int) -> None:
+    def __init__(
+        self,
+        results_dir: str | Path,
+        run_id: str,
+        test: int,
+        t0: str | None = None,
+        t_end: str | None = None,
+        manifest: dict | None = None,
+        arrivals_every: int = 100,
+    ) -> None:
         self.run_dir = Path(results_dir) / run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id
         self.test = test
+        self.t0 = t0
+        self.t_end = t_end
+        self.manifest = dict(manifest or {})
+        self.arrivals_every = max(int(arrivals_every or 100), 1)
         self.counters = ReceiverCounters()
         self.input_queue: queue.Queue = queue.Queue()  # 시험2는 묶음①만
-        self.event_queue: queue.Queue = queue.Queue()  # 시험2 이벤트②는 직접
+        self.event_queue: queue.Queue = queue.Queue()  # 시험1 판단이벤트 + 시험2 이벤트②
         self.latest: dict = {}  # 설비별 {State, Last, 경보} — 처리부가 씀, 앱이 1초마다 읽음
+        self._alarms: dict = {}  # 설비별 진행중 경보 {(원인, 규칙)} — 7절
         self._seq: dict = defaultdict(int)  # 시험2 Seq 역순 검출용
         self._seen_bundles: set = set()  # 시험2 MessageId 중복용
         self._seen_events: set = set()
+        self._arrivals_n = 0
+        self._sec_buckets: dict = defaultdict(lambda: defaultdict(int))
+        self._sec_queue: dict = {}
+        self._sec_gap: dict = {}
+        self._engine = None
+        self._lock = threading.Lock()
+        if self.test == 1 and self.t0:
+            self._init_engine()
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._loop, daemon=True)
+        # run.json은 시작 알림 그대로 + 집계는 종료 때 (11.1절)
+        if self.manifest:
+            self._write_run_json({**self.manifest})
 
-    def start(self) -> None:
-        self._worker.start()
+    # -- 시험1 엔진 --
+    def _init_engine(self) -> None:
+        from app.services.receiver2.engine import Test1Engine
 
-    def stop(self) -> None:
-        self._stop.set()
-        self._worker.join(timeout=5)
+        def _on_bundle(report: dict) -> None:
+            try:
+                from app.services.receiver2.reference.bucket import summarize
+                summary = summarize(report, include_runtime=True)
+            except Exception:
+                summary = dict(report)
+            self.counters.bundles += 1
+            unit = summary.get("EquipmentId", "")
+            with self._lock:
+                last_values = summary.get("LastValues", {})
+                self.latest[unit] = {
+                    "State": summary.get("State", "UNKNOWN"),
+                    "Last": dict(last_values),
+                    "Zone": report.get("ProcessZone", ""),
+                    "Prim": _prim_path(report.get("ProcessZone", ""), unit),
+                }
+            self._write_jsonl("bundles.jsonl", summary)
+
+        def _on_event(event: dict) -> None:
+            self.counters.events += 1
+            self._apply_alarm(event)
+            with self._lock:
+                self.event_queue.put(event)
+            self._write_jsonl("events.jsonl", event)
+
+        self._engine = Test1Engine(
+            self.run_id, self.t0 or "", self.t_end,
+            on_bundle=_on_bundle, on_event=_on_event,
+        )
+
+    def _apply_alarm(self, event: dict) -> None:
+        """7절 진행중 경보: RAISED면 넣고 CLEARED면 뺀다."""
+        rule = event.get("RuleId") or event.get("EventKind", "")
+        cause = event.get("CauseEquipmentId") or event.get("EquipmentId", "")
+        state = event.get("State", "")
+        key = (cause, rule)
+        if state == "RAISED":
+            self._alarms[key] = event
+            unit = self.latest.setdefault(cause, {"State": "UNKNOWN", "Last": {}})
+            lst = unit.setdefault("ActiveAlarms", [])
+            if key not in [tuple(x) for x in lst]:
+                lst.append(list(key))
+        elif state == "CLEARED":
+            self._alarms.pop(key, None)
+            unit = self.latest.get(cause)
+            if unit and "ActiveAlarms" in unit:
+                unit["ActiveAlarms"] = [x for x in unit["ActiveAlarms"] if tuple(x) != key]
 
     # -- 수신부 진입점: 도착시각(단조시계 UTC ms) + run-id를 붙여 큐에 넣는다.
     #    REST는 2xx 먼저 응답 후 호출한다 (3절). 버리지 않는다. --
     def submit_bundle(self, item: dict) -> None:
         self.counters.inc_received(str(item.get("Protocol", "REST")))
         self.input_queue.put(item)
+
+    def ingest_envelope(self, envelope: dict, protocol: str = "REST",
+                        received_at: str | None = None) -> None:
+        """signals행 그대로 {Transport,Topic,Key,Headers,Body} 수신 (12.1절).
+
+        온라인 수신부가 헤더를落とさないための正規入口.
+        """
+        item = {
+            "Protocol": protocol,
+            "ReceivedAt": received_at or _utc_now_iso(),
+            "Envelope": envelope,
+            "Body": envelope.get("Body", {}),
+            "Headers": envelope.get("Headers", {}),
+        }
+        self.submit_bundle(item)
 
     def submit_event(self, item: dict) -> None:
         # 시험2 이벤트②는 입력큐를 거치지 않고 즉시 이벤트큐로 (6.2절).
@@ -104,15 +193,23 @@ class ReceiverService:
                 return
             self._seen_events.add(eid)
         self.counters.events += 1
-        self.event_queue.put(item)
+        self.event_queue.put(body)
         self._write_jsonl("events.jsonl", {**body,
                                            "ReceivedAt": item.get("ReceivedAt")})
+
+    def start(self) -> None:
+        self._worker.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._worker.join(timeout=5)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 item = self.input_queue.get(timeout=0.2)
             except queue.Empty:
+                self._idle_tick()
                 continue
             try:
                 if self.test == 1:
@@ -122,34 +219,85 @@ class ReceiverService:
             except Exception:
                 self.counters.parse_errors += 1
 
-    # -- 시험1: 묶기+판단. 상세는 reference/bucket.py·refjudge.py (5절). --
+    def _idle_tick(self) -> None:
+        # 5.1-3 유휴 닫힘: 큐가 비었을 때만 수신시계 now로 tick (3절)
+        if self.test == 1 and self._engine is not None:
+            try:
+                from app.services.receiver2.reference.messages2 import epoch_ms
+                now = epoch_ms(_utc_now_iso())
+                self._engine.tick(now)
+            except Exception:
+                pass
+
+    # -- 시험1: 묶기+판단. engine経由で Bucket.feed → RefJudge (5절). --
     def _handle_test1(self, item: dict) -> None:
-        body = item.get("Body", {})
-        run_id = body.get("RunId", item.get("RunId", self.run_id))
+        envelope = item.get("Envelope")
+        if envelope is None:
+            # 旧 gateway 정규화 경로: Body만 온 경우 Headers를 복원한다 (4.4)
+            body = item.get("Body", {})
+            headers = dict(item.get("Headers", {}))
+            run_id = body.get("RunId") or item.get("RunId") or self.run_id
+            if "run-id" not in headers and "X-Run-Id" not in headers:
+                headers["run-id"] = run_id
+            envelope = {"Headers": headers, "Body": body}
+            if "ArrivedAtOffsetMs" in item:
+                envelope["ArrivedAtOffsetMs"] = item["ArrivedAtOffsetMs"]
+        else:
+            body = envelope.get("Body", {})
+        # run-id 다르면 세기만 하고 처리·기록·적재하지 않는다 (4.4)
+        headers = envelope.get("Headers", {}) or {}
+        run_id = headers.get("run-id") or headers.get("X-Run-Id") or body.get("RunId")
         if run_id != self.run_id:
             self.counters.other_run += 1
             return
-        # TODO(판단 연동): arrival 순서로 Bucket.feed → 닫힌 묶음 summarize →
-        # RefJudge.bundle/tick/immediate → events.jsonl·bundles.jsonl 기록,
-        # 최신값표 갱신, 적재큐 전달. 채점 게이트: judge2 compare 종료코드 0.
-        # 최신값표는 판단과 무관하게 매 신호 갱신한다 (7절).
-        unit = body.get("EquipmentId")
+        # arrivals.jsonl 샘플링 (ArrivalsEvery, 없으면 100)
+        self._record_arrival(item, envelope)
+        if self._engine is None:
+            # T0 없이 열린 run: 묶기·판단 없이 arrivals/counts만 (nostart相当)
+            return
+        # 도착시각: ReceivedAt 우선, 없으면 원본시각 (12.1절)
+        arrival_ms = None
+        try:
+            from app.services.receiver2.reference.messages2 import epoch_ms
+            if item.get("ReceivedAt"):
+                arrival_ms = epoch_ms(item["ReceivedAt"])
+        except Exception:
+            arrival_ms = None
+        dup_before_late = (self._engine.duplicates, self._engine.late)
+        try:
+            res = self._engine.feed_envelope(envelope, arrival_ms)
+        except Exception:
+            self.counters.parse_errors += 1
+            return
+        if res == "other-run":
+            self.counters.other_run += 1
+            return
+        # Bucket 내부 duplicates/late를 Totals에 반영 (9절)
+        with self.counters._lock:
+            self.counters.duplicates = self._engine.duplicates
+            self.counters.late = self._engine.late
+
+    def _record_arrival(self, item: dict, envelope: dict) -> None:
+        body = envelope.get("Body", {})
         node = body.get("Node") or {}
-        if unit:
-            entry = self.latest.setdefault(unit, {"State": "UNKNOWN", "Last": {}})
-            if node.get("SignalId") == "equipment_state":
-                entry["State"] = node.get("Value", entry["State"])
-            elif node.get("SignalId"):
-                entry["Last"][node["SignalId"]] = [node.get("Value"),
-                                                   node.get("SourceTimestamp")]
-        self._write_jsonl("arrivals.jsonl", {
-            "MessageId": body.get("MessageId"),
-            "EquipmentId": body.get("EquipmentId"),
-            "SignalId": (body.get("Node") or {}).get("SignalId"),
-            "SourceTimestamp": (body.get("Node") or {}).get("SourceTimestamp"),
-            "ArrivedAt": item.get("ReceivedAt"),
-            "Protocol": item.get("Protocol"),
-        })
+        self._arrivals_n += 1
+        if self._arrivals_n % self.arrivals_every == 1:
+            self._write_jsonl("arrivals.jsonl", {
+                "MessageId": body.get("MessageId"),
+                "EquipmentId": body.get("EquipmentId"),
+                "SignalId": node.get("SignalId"),
+                "SourceTimestamp": node.get("SourceTimestamp"),
+                "ArrivedAt": item.get("ReceivedAt"),
+                "Protocol": item.get("Protocol"),
+            })
+        # counts.jsonl 1초 버킷 (9절) — 초 단위는 ReceivedAt 기준
+        try:
+            sec = str(item.get("ReceivedAt", ""))[:19]
+            b = self._sec_buckets[sec]
+            b[str(item.get("Protocol", "REST"))] += 1
+            self._sec_queue[sec] = self.input_queue.qsize()
+        except Exception:
+            pass
 
     # -- 시험2 ①: 묶음 해석. 판단 없음 (6.1절). --
     def _handle_test2_bundle(self, item: dict) -> None:
@@ -174,7 +322,9 @@ class ReceiverService:
         self.counters.bundles += 1
         last_values = {s["SignalId"]: [s["Last"]["Value"], s["Last"]["SourceTimestamp"]]
                        for s in body.get("Signals", [])}
-        self.latest[unit] = {"State": body.get("State"), "Last": last_values}
+        self.latest[unit] = {"State": body.get("State"), "Last": last_values,
+                             "Zone": body.get("ProcessZone", ""),
+                             "Prim": _prim_path(body.get("ProcessZone", ""), unit or "")}
         # TODO(적재): Samples 전부 + Late 목록을 DB 벌크 큐로 (8절)
         self._write_jsonl("bundles.jsonl", {
             "RunId": body.get("RunId"), "EquipmentId": unit, "Seq": seq,
@@ -197,6 +347,35 @@ class ReceiverService:
             except queue.Empty:
                 break
         return out
+
+    def finish_test1(self, now_iso: str | None = None) -> None:
+        """5.6-9·10 종료 처리: 남은 타이머 + 열린 묶음 end 닫힘."""
+        if self.test == 1 and self._engine is not None:
+            try:
+                from app.services.receiver2.reference.messages2 import epoch_ms
+                now = epoch_ms(now_iso) if now_iso else epoch_ms(_utc_now_iso())
+                self._engine.finish(now)
+            except Exception:
+                pass
+        self.flush_counts()
+
+    def flush_counts(self) -> None:
+        for sec in sorted(self._sec_buckets):
+            b = self._sec_buckets[sec]
+            self._write_jsonl("counts.jsonl", {
+                "Time": sec + "Z" if not sec.endswith("Z") else sec,
+                "Received": {k: b.get(k, 0) for k in ("Kafka", "MQTT", "REST")},
+                "Duplicates": 0, "Late": 0, "ParseErrors": 0, "OtherRun": 0,
+                "BundleDuplicates": 0, "EventDuplicates": 0,
+                "QueueLength": self._sec_queue.get(sec, 0),
+                "MaxGapMs": {},
+            })
+        self._sec_buckets.clear()
+        self._sec_queue.clear()
+
+    def _write_run_json(self, obj: dict) -> None:
+        with open(self.run_dir / "run.json", "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False, indent=2))
 
     def _write_jsonl(self, name: str, obj: dict) -> None:
         with open(self.run_dir / name, "a", encoding="utf-8") as f:

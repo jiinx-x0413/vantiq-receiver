@@ -76,6 +76,7 @@ def build_gateway_app(
             )
 
         dialect = request.headers.get("x-schema-dialect") or "opcua_json"
+        run_id = request.headers.get("x-run-id") or request.headers.get("run-id")
 
         raw = RawGatewayMessage(
             dialect=dialect,
@@ -84,6 +85,7 @@ def build_gateway_app(
             payload=body,
             decoded=doc,
             protocol="rest",
+            headers={"X-Run-Id": run_id} if run_id else {},
         )
         try:
             await submit(raw)

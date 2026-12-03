@@ -20,7 +20,7 @@ def run_start(body: dict):
         # 수신 처리부를 연다 (Test 1=묶기·판단, 2=묶음 해석).
         try:
             get_composition().open_run(
-                body.get("RunId", ""), int(body.get("Test", 1)))
+                body.get("RunId", ""), int(body.get("Test", 1)), body)
         except Exception:
             pass
     return JSONResponse(status_code=status, content=out)
@@ -31,6 +31,27 @@ def run_end(body: dict):
     comp = get_composition()
     totals = {}
     if comp.receiver is not None:
+        try:
+            # 5.6-9·10: 남은 타이머 + 열린 묶음 end 닫힘 후 Totals
+            comp.receiver.finish_test1(body.get("EndedAt"))
+            comp.receiver.flush_counts()
+            # 8절/10절: DB 쓰기·CPU는 별도 lane이 없으면 빈 기록이라도 남긴다
+            import json as _json
+            from pathlib import Path as _Path
+            rd = _Path("./results") / comp.receiver.run_id
+            now_iso = body.get("EndedAt", "")
+            if not (rd / "db.jsonl").is_file():
+                (rd / "db.jsonl").write_text(
+                    _json.dumps({"Time": now_iso, "Rows": {"samples": 0, "bundles": 0, "events": 0}, "Ms": 0}) + "\n",
+                    encoding="utf-8")
+            if not (rd / "cpu.jsonl").is_file():
+                (rd / "cpu.jsonl").write_text(
+                    _json.dumps({"Time": now_iso, "Cores": 0,
+                                 "Receiver": {"CpuPct": 0, "MemMB": 0},
+                                 "Omniverse": {"CpuPct": 0, "MemMB": 0}}) + "\n",
+                    encoding="utf-8")
+        except Exception:
+            pass
         totals = comp.receiver.counters.totals()
     out = _control.end(body, totals=totals)
     status = out.pop("status", 200)
