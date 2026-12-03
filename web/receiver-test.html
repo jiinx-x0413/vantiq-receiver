@@ -194,6 +194,11 @@
           setResp({label: label, status: r.status + (r.ok ? ' 성공' : ' 실패'), body: pretty});
         }
 
+        const get = (label, path) => api('GET', path).then(r => {
+          show(label, r);
+          return r;
+        });
+
         async function autoAll() {
           setResp({label: '자동검사', status: '실행 중…', body: ''});
           mark('judge-real', 'field', '참조 zip의 judge2로 실행');
