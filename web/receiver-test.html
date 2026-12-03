@@ -252,6 +252,25 @@
         async function doSend() {
           const rid = runId;
           const eq = equip;
+          // 열린 run이 없거나 RunId가 다르면 먼저 시작 알림을 보낸다.
+          // run 없이 받은 신호는 귀속할 시험이 없어 기록되지 않는다.
+          const st = await api('GET', '/status');
+          const running = st.ok && st.json && st.json.State === 'Running' && st.json.RunId === rid;
+          if (!running) {
+            let body;
+            try { body = JSON.parse(startBody); } catch (e) { body = {}; }
+            body.RunId = rid;
+            body.Test = 1;
+            const sr = await api('POST', '/run/start', JSON.stringify(body));
+            show('POST /run/start (자동)', sr);
+            const ok = sr.ok && sr.json && sr.json.Ready === true;
+            mark('ctl-start', ok ? 'pass' : 'fail', 'HTTP ' + sr.status);
+            if (ok) mark('ctl-running', 'pass', 'Running');
+            if (!ok) {
+              mark('rest-accept', 'fail', '시작 실패: HTTP ' + sr.status);
+              return;
+            }
+          }
           const r = await api('POST', '/api/v1/telemetry/' + eq, teleBody, {'X-Schema-Dialect': 'opcua_json', 'X-Run-Id': rid});
           show('POST /api/v1/telemetry/' + eq, r);
           mark('rest-accept', r.status === 202 ? 'pass' : 'fail', 'HTTP ' + r.status);
@@ -354,6 +373,7 @@
                       <${TextInput} width="100%" label="설비 ID (URL 경로)" value=${equip} onChange=${setEquip} />
                       <${TextArea} width="100%" label="신호 메시지 본문 (opcua_json)" value=${teleBody} onChange=${setTeleBody} rows=${10} />
                       <${Button} label="REST 신호 보내기 + 기록·반영 검증" variant="primary" onClick=${doSend} />
+                  <${Text}>run이 닫혀 있으면 같은 Run ID로 시작 알림을 먼저 보낸 뒤 전송합니다.</${Text}>
                     </${Stack}>
                   </${Card}>
                   <${Card} width="100%">
