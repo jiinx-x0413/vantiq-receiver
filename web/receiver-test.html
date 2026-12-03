@@ -1,0 +1,224 @@
+<!doctype html>
+<!--
+  5번 수신 프로그램 시험 콘솔 (2차 시험, 사양서 ver.0)
+  Astryx CDN — no build step. Open in a browser or serve from anywhere.
+  Pinned to @astryxdesign 0.7.17; nothing resolves to "latest".
+  Talks to vantiq-receiver (default http://127.0.0.1:8001).
+  Start it with: .venv\Scripts\python.exe main.py  (or uvicorn main:app)
+-->
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@astryxdesign/core@0.7.17/src/reset.css" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@astryxdesign/core@0.7.17/dist/astryx.css" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@astryxdesign/theme-neutral@0.7.17/dist/theme.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "react": "https://esm.sh/react@19.2.0",
+          "react/jsx-runtime": "https://esm.sh/react@19.2.0/jsx-runtime",
+          "react-dom": "https://esm.sh/react-dom@19.2.0",
+          "react-dom/client": "https://esm.sh/react-dom@19.2.0/client",
+          "htm": "https://esm.sh/htm@3.1.1",
+          "@astryxdesign/core": "https://esm.sh/@astryxdesign/core@0.7.17?external=react,react-dom",
+          "@astryxdesign/theme-neutral": "https://esm.sh/@astryxdesign/theme-neutral@0.7.17?external=react,react-dom"
+        }
+      }
+    </script>
+    <style>
+      body {
+        font-family: var(--font-family-body);
+      }
+      #root:empty::after {
+        content: 'Loading…';
+        display: block;
+        padding: 2rem;
+        color: var(--color-text-secondary);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import * as React from 'react';
+      import {createRoot} from 'react-dom/client';
+      import htm from 'htm';
+      import {Theme, Stack, Card, Section, Heading, Text, Button, TextInput, TextArea, Badge, StatusDot, Banner} from '@astryxdesign/core';
+      import {neutralTheme} from '@astryxdesign/theme-neutral';
+
+      const h = htm.bind(React.createElement);
+      const useState = React.useState;
+
+      const START_SAMPLE = {
+        RunId: 'R2-TEST-1', Test: 1, Stage: 'relation_table', Scope: 'relation_table',
+        T0: '2026-12-15T01:30:00.000Z', TEnd: '2026-12-15T01:39:59.950Z',
+        DurationS: 600, Seed: 0, Noise: true, RulesVersion: '0.1',
+        RelationsVersion: '0.1', ArrivalsEvery: 100, Units: ['CMP_001']
+      };
+      const END_SAMPLE = {
+        RunId: 'R2-TEST-1', EndedAt: '2026-12-15T01:40:00.512Z',
+        SenderMaxDelayMs: 180
+      };
+      const TELE_SAMPLE = {
+        MessageId: '6d2d4a9e-6e5d-4b7e-9a7f-5b6d0a3c1e22',
+        EquipmentId: 'ETCH_2_020', EquipmentType: 'etch_chamber', ProcessZone: 'ETCH_2',
+        Node: {
+          NodeId: 'ns=4;s=Tool/etch_chamber/EquipmentState', Value: 'PRODUCTIVE',
+          SourceTimestamp: '2026-12-15T01:30:01.000Z', StatusCode: 'Good',
+          EngineeringUnits: 'enum', DataType: 'string', SignalId: 'equipment_state'
+        }
+      };
+
+      const CHECKS = [
+        ['§2', 'Kafka fab.telemetry.* 15개 구독, topic당 partition 3 (45개)'],
+        ['§2', 'MQTT fab/# QoS 1 + SUBACK 확인'],
+        ['§2', 'REST 8080 즉시 2xx 후 처리 / 시험2는 8081'],
+        ['§2', '8090은 127.0.0.1 전용, 브로커 주소는 설정파일 절체'],
+        ['§3', '처리부 단일 순서: 타이머·메시지 도착시각순 처리 (5.6)'],
+        ['§3', '수신시계=단조시계 UTC ms, 입력큐 무손실, 스레드 분리'],
+        ['§4.1', '시작위치=끝 offset 직접할당, run-id 헤더 확인'],
+        ['§4.4', 'equipment_state 6값·DataType 준수, 타 run-id는 계수만'],
+        ['§5', 'rules2/events2/relations yaml 로딩, plan_hash 불일치 422'],
+        ['§5.1', 'next/idle/end 닫힘, Last+이월, LateCount, 10초 중복제거'],
+        ['§5.2', 'R-S1 +3.0℃ / R-S2 σ0.3 — 60창·연속3·해제 S+30초'],
+        ['§5.3', 'R-X1/X2 원인연속6·영향3대, 대기목록, RAISED 3번째값'],
+        ['§5.4', 'T0+1초 타이머, R-T3 3초·R-T1 120초+2초확정, TEnd 뒤 중지'],
+        ['§5.5', '상태·알람 즉시처리, R-T2 정비전체해제, R-T4 60초유예'],
+        ['§6.1', '시험2 판단 없음, MessageId 중복→bundles_dup, Seq역순 저장만'],
+        ['§6.2', '시험2 이벤트 입력큐 우회 즉시전달, EventId 중복→events_dup'],
+        ['§7', '1초 스냅샷+이벤트 즉시, USD 경로, 조치코드 순서 준수'],
+        ['§7', 'R-X 원인강조+영향팝업, CLEAR 정상복귀 추적'],
+        ['§8', 'samples/bundles/events 3표 벌크, 판단·화면 DB역조회 금지'],
+        ['§9', 'RESULTS_DIR2/<RunId> 8종 JSONL, ISO8601 ms 기록'],
+        ['§9.1', 'EventId 형식, 허용오차 R-X·S·T3 1초 / R-T1·정의 0초'],
+        ['§9.2', '설비·PeriodStart 짝짓기, ClosedBy/BuiltAt 기록만'],
+        ['§10', '처리시간=ProcessedAt−BuiltAt(큐대기 포함), CPU 2초 분리'],
+        ['§11.1', 'Ready는 Kafka할당+MQTT확인+REST대기 후, 409/422 준수'],
+        ['§12.1', 'judge2 14항목 compare 종료코드 0, plan_hash 일치']
+      ];
+
+      function App() {
+        const [base, setBase] = useState('http://127.0.0.1:8001');
+        const [runId, setRunId] = useState('R2-TEST-1');
+        const [equip, setEquip] = useState('ETCH_2_020');
+        const [startBody, setStartBody] = useState(JSON.stringify(START_SAMPLE, null, 2));
+        const [endBody, setEndBody] = useState(JSON.stringify(END_SAMPLE, null, 2));
+        const [teleBody, setTeleBody] = useState(JSON.stringify(TELE_SAMPLE, null, 2));
+        const [resp, setResp] = useState({label: '대기 중', status: '', body: '버튼을 눌러 서버와 통신하십시오.'});
+        const [dots, setDots] = useState({health: ['neutral', '미확인'], ready: ['neutral', '미확인'], status: ['neutral', '미확인']});
+
+        async function call(label, method, path, body, headers, dotKey) {
+          const url = base.replace(/\/$/, '') + path;
+          setResp({label: label, status: '요청 중…', body: method + ' ' + url});
+          try {
+            const res = await fetch(url, {
+              method: method,
+              headers: Object.assign({'Content-Type': 'application/json'}, headers || {}),
+              body: body
+            });
+            const text = await res.text();
+            let pretty = text;
+            try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
+            const ok = res.ok;
+            setResp({label: label, status: res.status + (ok ? ' 성공' : ' 실패'), body: pretty});
+            if (dotKey) {
+              const next = Object.assign({}, dots);
+              next[dotKey] = [ok ? 'success' : 'error', res.status + (ok ? ' 정상' : ' 오류')];
+              setDots(next);
+            }
+          } catch (e) {
+            setResp({label: label, status: '연결 실패', body: String(e)});
+            if (dotKey) {
+              const next = Object.assign({}, dots);
+              next[dotKey] = ['error', '연결 실패'];
+              setDots(next);
+            }
+          }
+        }
+
+        const get = (label, path, dotKey) => call(label, 'GET', path, undefined, undefined, dotKey);
+        const post = (label, path, raw, headers) => call(label, 'POST', path, raw, headers, undefined);
+
+        return h`
+          <${Theme} theme=${neutralTheme} mode="system">
+            <${Stack} padding=${6} gap=${4} align="start">
+              <${Heading} level=${1}>5번 수신 프로그램 시험 콘솔</${Heading}>
+              <${Text}>2차 시험 사양서 ver.0 기준 수신기 동작 확인용입니다. Kafka·MQTT 실브로커 시험은 현장 단계(§12.2)에서 수행합니다.</${Text}>
+              <${Banner} status="info" title="알려진 간극 1건" description="X-Run-Id 헤더는 현재 run으로 귀속됩니다. 현장(§11.1)에서는 헤더 전달까지 연결합니다." />
+              <${Card} maxWidth=${880}>
+                <${Stack} gap=${3} align="start">
+                  <${Heading} level=${2}>1. 서버 연결</${Heading}>
+                  <${TextInput} label="서버 주소" value=${base} onChange=${setBase} placeholder="http://127.0.0.1:8001" />
+                  <${Stack} gap=${2} align="start">
+                    <${StatusDot} variant=${dots.health[0]} label=${'health ' + dots.health[1]} />
+                    <${StatusDot} variant=${dots.ready[0]} label=${'ready ' + dots.ready[1]} />
+                    <${StatusDot} variant=${dots.status[0]} label=${'status ' + dots.status[1]} />
+                  </${Stack}>
+                  <${Stack} gap=${2} align="start">
+                    <${Button} label="GET /health" variant="secondary" onClick=${() => get('GET /health', '/health', 'health')} />
+                    <${Button} label="GET /ready" variant="secondary" onClick=${() => get('GET /ready', '/ready', 'ready')} />
+                    <${Button} label="GET /status" variant="secondary" onClick=${() => get('GET /status', '/status', 'status')} />
+                    <${Button} label="GET /stats" variant="secondary" onClick=${() => get('GET /stats', '/stats')} />
+                    <${Button} label="GET /latest" variant="secondary" onClick=${() => get('GET /latest', '/latest')} />
+                  </${Stack}>
+                </${Stack}>
+              </${Card}>
+              <${Card} maxWidth=${880}>
+                <${Stack} gap=${3} align="start">
+                  <${Heading} level=${2}>2. 시험 제어 (§11.1)</${Heading}>
+                  <${TextArea} label="POST /run/start 요청 JSON" value=${startBody} onChange=${setStartBody} rows=${8} />
+                  <${Button} label="시험 시작 알림 보내기" variant="primary" onClick=${() => post('POST /run/start', '/run/start', startBody)} />
+                  <${TextArea} label="POST /run/end 요청 JSON" value=${endBody} onChange=${setEndBody} rows=${5} />
+                  <${Button} label="시험 종료 알림 보내기" variant="secondary" onClick=${() => post('POST /run/end', '/run/end', endBody)} />
+                </${Stack}>
+              </${Card}>
+              <${Card} maxWidth=${880}>
+                <${Stack} gap=${3} align="start">
+                  <${Heading} level=${2}>3. 수신 테스트 (§4.3·§7)</${Heading}>
+                  <${TextInput} label="Run ID (X-Run-Id 헤더)" value=${runId} onChange=${setRunId} />
+                  <${TextInput} label="설비 ID (URL 경로)" value=${equip} onChange=${setEquip} />
+                  <${TextArea} label="신호 메시지 본문 (opcua_json)" value=${teleBody} onChange=${setTeleBody} rows=${10} />
+                  <${Button} label="REST 신호 보내기 (202 확인)" variant="primary" onClick=${() => post('POST /api/v1/telemetry/<설비>', '/api/v1/telemetry/' + equip, teleBody, {'X-Schema-Dialect': 'opcua_json', 'X-Run-Id': runId})} />
+                  <${Text}>202 수락 후 arrivals.jsonl 기록과 /latest 반영을 확인하십시오 (results/&lt;RunId&gt;/).</${Text}>
+                </${Stack}>
+              </${Card}>
+              <${Card} maxWidth=${880}>
+                <${Stack} gap=${2} align="start">
+                  <${Heading} level=${2}>응답</${Heading}>
+                  <${Badge} label=${resp.label} variant="info" />
+                  <${Text}>${resp.status}</${Text}>
+                  <${TextArea} label="응답 본문" value=${resp.body} isReadOnly=${true} rows=${12} />
+                </${Stack}>
+              </${Card}>
+              <${Section} maxWidth=${880}>
+                <${Stack} gap=${2} align="start">
+                  <${Heading} level=${2}>개발 확인 체크리스트 (문서 절 기준)</${Heading}>
+                  ${CHECKS.map((c, i) => h`
+                    <${Stack} key=${i} gap=${2} align="start">
+                      <${Badge} label=${c[0]} variant="neutral" />
+                      <${Text}>${c[1]}</${Text}>
+                    </${Stack}>
+                  `)}
+                </${Stack}>
+              </${Section}>
+            </${Stack}>
+          </${Theme}>
+        `;
+      }
+
+      createRoot(document.getElementById('root')).render(h`<${App} />`);
+    </script>
+  </body>
+</html>

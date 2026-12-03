@@ -103,7 +103,8 @@ class ReceiverService:
     # -- 시험1: 묶기+판단. 상세는 reference/bucket.py·refjudge.py (5절). --
     def _handle_test1(self, item: dict) -> None:
         body = item.get("Body", {})
-        if body.get("RunId", item.get("RunId")) != self.run_id:
+        run_id = body.get("RunId", item.get("RunId", self.run_id))
+        if run_id != self.run_id:
             self.counters.other_run += 1
             return
         # TODO(판단 연동): arrival 순서로 Bucket.feed → 닫힌 묶음 summarize →

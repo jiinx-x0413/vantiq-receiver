@@ -31,7 +31,73 @@ class ReceiverComposition:
         self.vantiq_ingress = None
 
     async def startup(self) -> None:
-        log.info("receiver startup: ingest lanes attach here")
+        # 수신 lane을 연다. Kafka/MQTT 어댑터는 브로커가 있을 때 붙는다.
+        # REST는 마운트된 gateway 라우터로 즉시 받는다 (즉시 2xx).
+        import time as _time
+
+        from app.services.gateway_ingest.ingress_service import (
+            GatewayIngressService,
+        )
+
+        ingress = GatewayIngressService(
+            publish=self._forward_point,
+            epoch_base=int(_time.time() * 1000),
+        )
+        await ingress.start()
+        self.gateway_ingress = ingress
+        log.info("receiver startup: ingest lane open")
+
+    def _forward_point(self, point: Any) -> None:
+        """gateway 정규화 포인트 → 수신 입력큐 (opcua_json Body 재구성).
+
+        알려진 간극: X-Run-Id 헤더는 gateway가 전달하지 않아 현재 run으로
+        귀속된다. 현장(11.1절)에서는 헤더 전달까지 연결한다.
+        """
+        if self.receiver is None:
+            return
+        stream = getattr(point, "stream", None)
+        equipment_id = getattr(stream, "equipment_id", None)
+        signal_id = getattr(stream, "signal_id", None)
+        value = getattr(point, "value", None)
+        if equipment_id is None or signal_id is None:
+            return
+        if isinstance(value, bool):
+            dtype = "boolean"
+        elif isinstance(value, int):
+            dtype = "integer"
+        elif isinstance(value, float):
+            dtype = "float"
+        else:
+            dtype = "string"
+        import datetime as _dt
+
+        ts = getattr(point, "event_time", 0)
+        try:
+            iso = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+                   + _dt.timedelta(milliseconds=int(ts))).isoformat(
+                       timespec="milliseconds").replace("+00:00", "Z")
+        except Exception:
+            iso = str(ts)
+        source = str(getattr(point, "source", "") or "").lower()
+        protocol = {"kafka": "Kafka", "mqtt": "MQTT"}.get(source, "REST")
+        self.receiver.submit_bundle({
+            "Protocol": protocol,
+            "ReceivedAt": iso,
+            "Body": {
+                "MessageId": str(getattr(point, "message_id", "")
+                                 or f"{equipment_id}:{signal_id}:{ts}"),
+                "EquipmentId": equipment_id,
+                "EquipmentType": str(getattr(point, "equipment_type", "") or ""),
+                "ProcessZone": "",
+                "Node": {
+                    "SignalId": signal_id,
+                    "Value": value,
+                    "SourceTimestamp": iso,
+                    "EngineeringUnits": str(getattr(point, "unit", "") or ""),
+                    "DataType": dtype,
+                },
+            },
+        })
 
     async def shutdown(self) -> None:
         if self.receiver is not None:
@@ -51,6 +117,12 @@ class ReceiverComposition:
             return {"latest": {}}
         snap = self.receiver.snapshot()
         return {"latest": dict(list(snap.items())[:limit])}
+
+    def health(self) -> dict:
+        return {"ok": True, "service": "vantiq-receiver"}
+
+    def ready(self) -> tuple:
+        return True, {"ready": True, "service": "vantiq-receiver"}
 
     def stats(self) -> dict:
         if self.receiver is None:
