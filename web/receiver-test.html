@@ -282,9 +282,12 @@
               f.json.files.forEach(fl => { if (fl.name === 'arrivals.jsonl') arr = fl.lines; });
             }
             mark('rec-arrivals', arr > 0 ? 'pass' : 'fail', 'arrivals ' + arr + '행');
+            // 최신값표 키는 URL이 아니라 본문의 EquipmentId다.
+            let bodyEq = eq;
+            try { bodyEq = JSON.parse(teleBody).EquipmentId || eq; } catch (e) {}
             const l = await api('GET', '/latest');
-            const has = !!(l.ok && l.json && l.json.latest && l.json.latest[eq]);
-            mark('view-latest', has ? 'pass' : 'fail', has ? eq + ' 반영' : '미반영');
+            const has = !!(l.ok && l.json && l.json.latest && l.json.latest[bodyEq]);
+            mark('view-latest', has ? 'pass' : 'fail', has ? bodyEq + ' 반영' : bodyEq + ' 미반영');
             show('POST /api/v1/telemetry/' + eq + ' → 검증', r);
           }
         }
