@@ -35,6 +35,16 @@ class ReceiverCounters:
         self.seq_out_of_order = 0
         self.bundle_duplicates = 0
         self.event_duplicates = 0
+        self.bundles = 0  # 처리 수락한 묶음 수 (로그박스용, 채점 외)
+        self.events = 0  # 처리 수락한 이벤트 수 (로그박스용, 채점 외)
+        self.started_at = time.monotonic()
+
+    def inc_received(self, protocol: str) -> None:
+        with self._lock:
+            if protocol in self.received:
+                self.received[protocol] += 1
+            else:
+                self.received["REST"] += 1
 
     def totals(self) -> dict:
         with self._lock:
@@ -78,12 +88,24 @@ class ReceiverService:
     # -- 수신부 진입점: 도착시각(단조시계 UTC ms) + run-id를 붙여 큐에 넣는다.
     #    REST는 2xx 먼저 응답 후 호출한다 (3절). 버리지 않는다. --
     def submit_bundle(self, item: dict) -> None:
+        self.counters.inc_received(str(item.get("Protocol", "REST")))
         self.input_queue.put(item)
 
     def submit_event(self, item: dict) -> None:
-        # 시험2 이벤트②는 입력큐를 거치지 않고 즉시 이벤트큐로 (6.2절)
+        # 시험2 이벤트②는 입력큐를 거치지 않고 즉시 이벤트큐로 (6.2절).
+        # 같은 EventId 재전송은 처음 것만 반영하고 중복 파일에 둔다.
+        body = item.get("Body", {})
+        eid = body.get("EventId")
+        if eid is not None:
+            if eid in self._seen_events:
+                self.counters.event_duplicates += 1
+                self._write_jsonl("events_dup.jsonl", {
+                    **body, "ReceivedAt": item.get("ReceivedAt")})
+                return
+            self._seen_events.add(eid)
+        self.counters.events += 1
         self.event_queue.put(item)
-        self._write_jsonl("events.jsonl", {**item.get("Body", {}),
+        self._write_jsonl("events.jsonl", {**body,
                                            "ReceivedAt": item.get("ReceivedAt")})
 
     def _loop(self) -> None:
@@ -139,6 +161,7 @@ class ReceiverService:
         if seq <= self._seq[unit]:
             self.counters.seq_out_of_order += 1  # 저장·기록만, 불합격 아님 (9.2절)
         self._seq[unit] = max(self._seq[unit], seq)
+        self.counters.bundles += 1
         last_values = {s["SignalId"]: [s["Last"]["Value"], s["Last"]["SourceTimestamp"]]
                        for s in body.get("Signals", [])}
         self.latest[unit] = {"State": body.get("State"), "Last": last_values}

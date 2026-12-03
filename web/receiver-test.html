@@ -110,7 +110,10 @@
       ];
 
       function App() {
-        const [base, setBase] = useState('http://127.0.0.1:8001');
+        const DEFAULT_BASE = (window.location.protocol.indexOf('http') === 0 && window.location.host)
+          ? window.location.origin
+          : 'http://127.0.0.1:8090';
+        const [base, setBase] = useState(DEFAULT_BASE);
         const [runId, setRunId] = useState('R2-TEST-1');
         const [equip, setEquip] = useState('ETCH_2_020');
         const [startBody, setStartBody] = useState(JSON.stringify(START_SAMPLE, null, 2));

@@ -8,14 +8,18 @@ FastAPI `app` + lifespan (composition startup/shutdown).
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 
 from app.api.routers.health_router import router as health_router
 from app.api.routers.run_router import router as run_router
 from app.composition import get_composition
 from app.services.gateway_ingest.router import build_gateway_app
 from app.services.gateway_ingest.types import GatewayInactive
+
+_TEST_PAGE = Path(__file__).resolve().parent / "web" / "receiver-test.html"
 
 
 @asynccontextmanager
@@ -30,6 +34,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="vantiq-receiver", lifespan=lifespan)
 app.include_router(health_router)
 app.include_router(run_router)
+
+
+@app.get("/test-console", include_in_schema=False)
+def test_console():
+    """시험 콘솔 페이지 (web/receiver-test.html). 서버와 같은 주소로 열면
+    서버 주소 입력 없이 바로 통신한다."""
+    return FileResponse(str(_TEST_PAGE), media_type="text/html")
 
 
 async def _gateway_submit(raw) -> None:

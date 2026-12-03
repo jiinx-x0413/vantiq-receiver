@@ -11,12 +11,17 @@ receiver2 서비스(시험1 묶기·판단 / 시험2 ①② 해석) + 영속 계
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Optional
 
 log = logging.getLogger("receiver.composition")
+
+# relay의 logging.summary_interval_s와 같은 역할. 5초마다 요약 박스 1줄.
+SUMMARY_INTERVAL_S = 5.0
 
 _composition: Optional["ReceiverComposition"] = None
 
@@ -45,6 +50,7 @@ class ReceiverComposition:
         )
         await ingress.start()
         self.gateway_ingress = ingress
+        self._summary_task = asyncio.create_task(self._summary_loop())
         log.info("receiver startup: ingest lane open")
 
     def _forward_point(self, point: Any) -> None:
@@ -100,8 +106,62 @@ class ReceiverComposition:
         })
 
     async def shutdown(self) -> None:
+        task = getattr(self, "_summary_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         if self.receiver is not None:
             self.receiver.stop()
+
+    async def _summary_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(SUMMARY_INTERVAL_S)
+            except asyncio.CancelledError:
+                break
+            try:
+                self._log_summary()
+            except Exception as exc:
+                log.warning("summary failed: %s", exc)
+
+    def _log_summary(self) -> None:
+        """relay summary 박스와 같은 역할. 5초마다 1박스 (10절 측정용)."""
+        import time as _time
+
+        db = os.getenv("DATABASE", "postgres")
+        if self.receiver is None:
+            total_in = 0
+            line1 = "receiver summary [idle]"
+            line2 = "SRC:wait -> MK:- -> DB:%s -> OUT:omniverse" % db
+            line3 = "in +0 (0) | bundle +0 | event +0 | drop +0 | depth 0 | tps 0.0"
+            line4 = "dup 0 | late 0 | parse 0 | other-run 0"
+        else:
+            r = self.receiver
+            c = r.counters
+            elapsed = max(_time.monotonic() - c.started_at, 1.0)
+            total_in = sum(c.received.values())
+            drop = (c.duplicates + c.parse_errors + c.other_run
+                    + c.bundle_duplicates + c.event_duplicates)
+            depth = r.input_queue.qsize()
+            src = "pc1" if r.test == 1 else "edge3"
+            mk = "bucket+judge" if r.test == 1 else "parse"
+            line1 = "receiver summary [test=%d run=%s]" % (r.test, r.run_id)
+            line2 = "SRC:%s -> MK:%s -> DB:%s -> OUT:omniverse" % (src, mk, db)
+            line3 = ("in +%d (%d) | bundle +%d | event +%d | drop +%d | "
+                     "depth %d | tps %.1f" % (
+                         total_in, total_in, c.bundles, c.events,
+                         drop, depth, total_in / elapsed))
+            line4 = ("dup %d | late %d | parse %d | other-run %d | "
+                     "seq-ooo %d | b-dup %d | e-dup %d" % (
+                         c.duplicates, c.late, c.parse_errors, c.other_run,
+                         c.seq_out_of_order, c.bundle_duplicates,
+                         c.event_duplicates))
+        bar = "+" + "-" * 66 + "+"
+        log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n| %-64s |\n| %-64s |\n%s",
+                 bar, line1, line2, bar, line3, line4, bar)
 
     # -- run 제어에서 호출 --
     def open_run(self, run_id: str, test: int) -> Any:
