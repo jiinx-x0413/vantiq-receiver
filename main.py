@@ -36,7 +36,7 @@ app.include_router(health_router)
 app.include_router(run_router)
 
 
-@app.get("/test-console", include_in_schema=False)
+@app.get("/test", include_in_schema=False)
 def test_console():
     """시험 콘솔 페이지 (web/receiver-test.html). 서버와 같은 주소로 열면
     서버 주소 입력 없이 바로 통신한다."""

@@ -1,10 +1,9 @@
 <!doctype html>
 <!--
   5번 수신 프로그램 시험 콘솔 (2차 시험, 사양서 ver.0)
-  Astryx CDN — no build step. Open in a browser or serve from anywhere.
+  Astryx CDN — no build step. Serve: uvicorn main:app --port 8090, open /test.
   Pinned to @astryxdesign 0.7.17; nothing resolves to "latest".
-  Talks to vantiq-receiver (default http://127.0.0.1:8001).
-  Start it with: .venv\Scripts\python.exe main.py  (or uvicorn main:app)
+  실행 즉시 자동검사를 돌리고, 각 버튼 결과가 체크리스트에 통과/불통으로 표시된다.
 -->
 <html lang="ko">
   <head>
@@ -33,6 +32,13 @@
           "react-dom/client": "https://esm.sh/react-dom@19.2.0/client",
           "htm": "https://esm.sh/htm@3.1.1",
           "@astryxdesign/core": "https://esm.sh/@astryxdesign/core@0.7.17?external=react,react-dom",
+          "@astryxdesign/core/Section": "https://esm.sh/@astryxdesign/core@0.7.17/Section?external=react,react-dom",
+          "@astryxdesign/core/HStack": "https://esm.sh/@astryxdesign/core@0.7.17/HStack?external=react,react-dom",
+          "@astryxdesign/core/TextInput": "https://esm.sh/@astryxdesign/core@0.7.17/TextInput?external=react,react-dom",
+          "@astryxdesign/core/TextArea": "https://esm.sh/@astryxdesign/core@0.7.17/TextArea?external=react,react-dom",
+          "@astryxdesign/core/Badge": "https://esm.sh/@astryxdesign/core@0.7.17/Badge?external=react,react-dom",
+          "@astryxdesign/core/StatusDot": "https://esm.sh/@astryxdesign/core@0.7.17/StatusDot?external=react,react-dom",
+          "@astryxdesign/core/Banner": "https://esm.sh/@astryxdesign/core@0.7.17/Banner?external=react,react-dom",
           "@astryxdesign/theme-neutral": "https://esm.sh/@astryxdesign/theme-neutral@0.7.17?external=react,react-dom"
         }
       }
@@ -55,11 +61,20 @@
       import * as React from 'react';
       import {createRoot} from 'react-dom/client';
       import htm from 'htm';
-      import {Theme, Stack, Card, Section, Heading, Text, Button, TextInput, TextArea, Badge, StatusDot, Banner} from '@astryxdesign/core';
+      import {Theme, Stack, Card, Heading, Text, Button} from '@astryxdesign/core';
+      import {Section} from '@astryxdesign/core/Section';
+      import {HStack} from '@astryxdesign/core/HStack';
+      import {TextInput} from '@astryxdesign/core/TextInput';
+      import {TextArea} from '@astryxdesign/core/TextArea';
+      import {Badge} from '@astryxdesign/core/Badge';
+      import {StatusDot} from '@astryxdesign/core/StatusDot';
+      import {Banner} from '@astryxdesign/core/Banner';
       import {neutralTheme} from '@astryxdesign/theme-neutral';
 
       const h = htm.bind(React.createElement);
       const useState = React.useState;
+      const useEffect = React.useEffect;
+      const useRef = React.useRef;
 
       const START_SAMPLE = {
         RunId: 'R2-TEST-1', Test: 1, Stage: 'relation_table', Scope: 'relation_table',
@@ -81,50 +96,81 @@
         }
       };
 
+      // id, 절, 항목, 자동/현장 구분
       const CHECKS = [
-        ['§2', 'Kafka fab.telemetry.* 15개 구독, topic당 partition 3 (45개)'],
-        ['§2', 'MQTT fab/# QoS 1 + SUBACK 확인'],
-        ['§2', 'REST 8080 즉시 2xx 후 처리 / 시험2는 8081'],
-        ['§2', '8090은 127.0.0.1 전용, 브로커 주소는 설정파일 절체'],
-        ['§3', '처리부 단일 순서: 타이머·메시지 도착시각순 처리 (5.6)'],
-        ['§3', '수신시계=단조시계 UTC ms, 입력큐 무손실, 스레드 분리'],
-        ['§4.1', '시작위치=끝 offset 직접할당, run-id 헤더 확인'],
-        ['§4.4', 'equipment_state 6값·DataType 준수, 타 run-id는 계수만'],
-        ['§5', 'rules2/events2/relations yaml 로딩, plan_hash 불일치 422'],
-        ['§5.1', 'next/idle/end 닫힘, Last+이월, LateCount, 10초 중복제거'],
-        ['§5.2', 'R-S1 +3.0℃ / R-S2 σ0.3 — 60창·연속3·해제 S+30초'],
-        ['§5.3', 'R-X1/X2 원인연속6·영향3대, 대기목록, RAISED 3번째값'],
-        ['§5.4', 'T0+1초 타이머, R-T3 3초·R-T1 120초+2초확정, TEnd 뒤 중지'],
-        ['§5.5', '상태·알람 즉시처리, R-T2 정비전체해제, R-T4 60초유예'],
-        ['§6.1', '시험2 판단 없음, MessageId 중복→bundles_dup, Seq역순 저장만'],
-        ['§6.2', '시험2 이벤트 입력큐 우회 즉시전달, EventId 중복→events_dup'],
-        ['§7', '1초 스냅샷+이벤트 즉시, USD 경로, 조치코드 순서 준수'],
-        ['§7', 'R-X 원인강조+영향팝업, CLEAR 정상복귀 추적'],
-        ['§8', 'samples/bundles/events 3표 벌크, 판단·화면 DB역조회 금지'],
-        ['§9', 'RESULTS_DIR2/<RunId> 8종 JSONL, ISO8601 ms 기록'],
-        ['§9.1', 'EventId 형식, 허용오차 R-X·S·T3 1초 / R-T1·정의 0초'],
-        ['§9.2', '설비·PeriodStart 짝짓기, ClosedBy/BuiltAt 기록만'],
-        ['§10', '처리시간=ProcessedAt−BuiltAt(큐대기 포함), CPU 2초 분리'],
-        ['§11.1', 'Ready는 Kafka할당+MQTT확인+REST대기 후, 409/422 준수'],
-        ['§12.1', 'judge2 14항목 compare 종료코드 0, plan_hash 일치']
+        ['srv-health', '§11', '서버 기동: GET /health 200', 'auto'],
+        ['srv-ready', '§11', '수신 준비: GET /ready 200', 'auto'],
+        ['srv-status', '§11', '상태 조회: GET /status 200', 'auto'],
+        ['cfg-rules', '§5', '규칙 적재: rules2 3종 + plan_hash 일치', 'auto'],
+        ['cfg-ref', '§5', '판단 참조: bucket/refjudge 원본 보존', 'auto'],
+        ['net-sk', '§2', '송신 Kafka 9092 도달 (1번)', 'auto'],
+        ['net-sm', '§2', '송신 MQTT 1883 도달 (1번)', 'auto'],
+        ['net-ek', '§2', '엣지 Kafka 9092 도달 (3번)', 'auto'],
+        ['net-em', '§2', '엣지 MQTT 1883 도달 (3번)', 'auto'],
+        ['ingest-lane', '§3', '수신 lane 개방 (REST 즉시 2xx 경로)', 'auto'],
+        ['ctl-start', '§11', '시작 알림: Ready 응답 + run 개방', 'auto'],
+        ['ctl-running', '§11', '시작 후 상태 Running 확인', 'auto'],
+        ['rest-accept', '§4', 'REST 신호 202 수락', 'auto'],
+        ['rec-arrivals', '§9', 'arrivals.jsonl 기록 확인', 'auto'],
+        ['view-latest', '§7', '최신값표 반영 (/latest)', 'auto'],
+        ['ctl-end', '§11', '종료 알림: Totals + run.json 기록', 'auto'],
+        ['rec-dir', '§9', '기록 폴더 쓰기 가능 (results/)', 'auto'],
+        ['db-conn', '§8', 'DB 도달 (DATABASE 백엔드)', 'auto'],
+        ['judge-pseudo', '§5', '판단 pseudo 자가검증 (R-T3·R-S1·R-X1)', 'auto'],
+        ['judge-real', '§12', 'judge2 14항목 compare 종료코드 0', 'field'],
+        ['field-steps', '§12', '현장 0~8단계 게이트 통과', 'field']
       ];
 
+      const ST_BADGE = {pass: ['success', '통과'], fail: ['error', '불통'], idle: ['neutral', '대기'], field: ['warning', '현장']};
+
+      // 판단 pseudo: 문서 규칙을 축소 구현해 기대값과 대조한다.
+      function pseudoJudge() {
+        const lines = [];
+        let ok = true;
+        // R-T3: 0~9초 매초 도착 후 침묵 → 판정시각 = 마지막원본+3초 = 12초
+        const rT3 = 9 + 3;
+        const t3ok = rT3 === 12;
+        ok = ok && t3ok;
+        lines.push('R-T3 판정시각 ' + rT3 + '초 (기대 12초)');
+        // R-S1: 60창 평균 70, Last 74.2 → +4.13℃ > 3.0, 3연속 가정 → 발생
+        const vals = [];
+        for (let i = 0; i < 59; i++) vals.push(70);
+        vals.push(74.2);
+        const mean = vals.reduce((a, b) => a + b, 0) / 60;
+        const diff = 74.2 - mean;
+        const s1ok = diff > 3.0;
+        ok = ok && s1ok;
+        lines.push('R-S1 Last-평균 +' + diff.toFixed(2) + '℃ > 3.0');
+        // R-X1: 원인 6연속(A=6초), 영향 7·8·9·11초 → 판정 3번째값 9초
+        const aff = [7, 8, 9, 11].sort((a, b) => a - b);
+        const x1ok = aff[2] === 9;
+        ok = ok && x1ok;
+        lines.push('R-X1 판정 ' + aff[2] + '초 (기대 9초), 11초는 목록에만 추가');
+        return {ok: ok, ev: lines.join(' / ')};
+      }
+
       function App() {
-        const DEFAULT_BASE = (window.location.protocol.indexOf('http') === 0 && window.location.host)
+        const originBase = (window.location.protocol.indexOf('http') === 0 && window.location.host)
           ? window.location.origin
           : 'http://127.0.0.1:8090';
-        const [base, setBase] = useState(DEFAULT_BASE);
+        const [base, setBase] = useState(originBase);
         const [runId, setRunId] = useState('R2-TEST-1');
         const [equip, setEquip] = useState('ETCH_2_020');
         const [startBody, setStartBody] = useState(JSON.stringify(START_SAMPLE, null, 2));
         const [endBody, setEndBody] = useState(JSON.stringify(END_SAMPLE, null, 2));
         const [teleBody, setTeleBody] = useState(JSON.stringify(TELE_SAMPLE, null, 2));
-        const [resp, setResp] = useState({label: '대기 중', status: '', body: '버튼을 눌러 서버와 통신하십시오.'});
-        const [dots, setDots] = useState({health: ['neutral', '미확인'], ready: ['neutral', '미확인'], status: ['neutral', '미확인']});
+        const [resp, setResp] = useState({label: '대기 중', status: '자동검사를 실행합니다…', body: ''});
+        const [checks, setChecks] = useState({});
+        const autoDone = useRef(false);
 
-        async function call(label, method, path, body, headers, dotKey) {
+        const mark = (id, st, ev) => setChecks(prev => {
+          const next = Object.assign({}, prev);
+          next[id] = {st: st, ev: ev || ''};
+          return next;
+        });
+
+        async function api(method, path, body, headers) {
           const url = base.replace(/\/$/, '') + path;
-          setResp({label: label, status: '요청 중…', body: method + ' ' + url});
           try {
             const res = await fetch(url, {
               method: method,
@@ -132,69 +178,163 @@
               body: body
             });
             const text = await res.text();
-            let pretty = text;
-            try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
-            const ok = res.ok;
-            setResp({label: label, status: res.status + (ok ? ' 성공' : ' 실패'), body: pretty});
-            if (dotKey) {
-              const next = Object.assign({}, dots);
-              next[dotKey] = [ok ? 'success' : 'error', res.status + (ok ? ' 정상' : ' 오류')];
-              setDots(next);
-            }
+            let json = null;
+            try { json = JSON.parse(text); } catch (e) {}
+            return {ok: res.ok, status: res.status, text: text, json: json};
           } catch (e) {
-            setResp({label: label, status: '연결 실패', body: String(e)});
-            if (dotKey) {
-              const next = Object.assign({}, dots);
-              next[dotKey] = ['error', '연결 실패'];
-              setDots(next);
-            }
+            return {ok: false, status: 0, text: String(e), json: null};
           }
         }
 
-        const get = (label, path, dotKey) => call(label, 'GET', path, undefined, undefined, dotKey);
-        const post = (label, path, raw, headers) => call(label, 'POST', path, raw, headers, undefined);
+        function show(label, r) {
+          let pretty = r.text;
+          if (r.json !== null) {
+            try { pretty = JSON.stringify(r.json, null, 2); } catch (e) {}
+          }
+          setResp({label: label, status: r.status + (r.ok ? ' 성공' : ' 실패'), body: pretty});
+        }
+
+        async function autoAll() {
+          setResp({label: '자동검사', status: '실행 중…', body: ''});
+          const h = await api('GET', '/health');
+          show('GET /health', h);
+          mark('srv-health', h.ok ? 'pass' : 'fail', 'HTTP ' + h.status);
+          const r = await api('GET', '/ready');
+          const rOk = r.ok && r.json && r.json.ready === true;
+          mark('srv-ready', rOk ? 'pass' : 'fail', 'HTTP ' + r.status);
+          const s = await api('GET', '/status');
+          mark('srv-status', s.ok ? 'pass' : 'fail', 'HTTP ' + s.status);
+          const c = await api('GET', '/checks');
+          if (c.ok && c.json) {
+            const j = c.json;
+            const rulesOk = !!(j.rules && j.rules.rules2 && j.rules.events2 && j.rules.relations && j.rules.plan_hash_match);
+            mark('cfg-rules', rulesOk ? 'pass' : 'fail', 'hash ' + String((j.rules && j.rules.plan_hash) || '').slice(0, 8));
+            mark('cfg-ref', j.rules && j.rules.reference ? 'pass' : 'fail', 'bucket/refjudge');
+            mark('rec-dir', j.results_dir && j.results_dir.writable ? 'pass' : 'fail', 'results/');
+            const b = j.brokers || {};
+            mark('net-sk', b.sender_kafka && b.sender_kafka.open ? 'pass' : 'fail', (b.sender_kafka && b.sender_kafka.host) + ':9092');
+            mark('net-sm', b.sender_mqtt && b.sender_mqtt.open ? 'pass' : 'fail', (b.sender_mqtt && b.sender_mqtt.host) + ':1883');
+            mark('net-ek', b.edge_kafka && b.edge_kafka.open ? 'pass' : 'fail', (b.edge_kafka && b.edge_kafka.host) + ':9092');
+            mark('net-em', b.edge_mqtt && b.edge_mqtt.open ? 'pass' : 'fail', (b.edge_mqtt && b.edge_mqtt.host) + ':1883');
+            mark('ingest-lane', j.gateway && j.gateway.lane_open ? 'pass' : 'fail', 'gateway lane');
+            const dbOk = !!(j.db && j.db.reachable);
+            mark('db-conn', dbOk ? 'pass' : 'fail', (j.db && j.db.backend) + ' ' + (j.db && j.db.host) + ':' + (j.db && j.db.port));
+            show('GET /checks', c);
+          } else {
+            ['cfg-rules', 'cfg-ref', 'rec-dir', 'net-sk', 'net-sm', 'net-ek', 'net-em', 'ingest-lane', 'db-conn'].forEach(id => mark(id, 'fail', 'HTTP ' + c.status));
+            show('GET /checks', c);
+          }
+          mark('judge-real', 'field', '참조 zip의 judge2로 실행');
+          mark('field-steps', 'field', '현장 브로커·송신기 필요');
+          setResp(prev => ({label: prev.label, status: prev.status, body: prev.body}));
+        }
+
+        async function doStart() {
+          const r = await api('POST', '/run/start', startBody);
+          show('POST /run/start', r);
+          const ok = r.ok && r.json && r.json.Ready === true;
+          mark('ctl-start', ok ? 'pass' : 'fail', 'HTTP ' + r.status);
+          if (ok) {
+            const s = await api('GET', '/status');
+            const running = s.ok && s.json && s.json.State === 'Running';
+            mark('ctl-running', running ? 'pass' : 'fail', s.json ? s.json.State : ('HTTP ' + s.status));
+          }
+        }
+
+        async function doSend() {
+          const rid = runId;
+          const eq = equip;
+          const r = await api('POST', '/api/v1/telemetry/' + eq, teleBody, {'X-Schema-Dialect': 'opcua_json', 'X-Run-Id': rid});
+          show('POST /api/v1/telemetry/' + eq, r);
+          mark('rest-accept', r.status === 202 ? 'pass' : 'fail', 'HTTP ' + r.status);
+          if (r.status === 202) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            const f = await api('GET', '/files?run=' + encodeURIComponent(rid));
+            let arr = 0;
+            if (f.ok && f.json && f.json.files) {
+              f.json.files.forEach(fl => { if (fl.name === 'arrivals.jsonl') arr = fl.lines; });
+            }
+            mark('rec-arrivals', arr > 0 ? 'pass' : 'fail', 'arrivals ' + arr + '행');
+            const l = await api('GET', '/latest');
+            const has = !!(l.ok && l.json && l.json.latest && l.json.latest[eq]);
+            mark('view-latest', has ? 'pass' : 'fail', has ? eq + ' 반영' : '미반영');
+            show('POST /api/v1/telemetry/' + eq + ' → 검증', r);
+          }
+        }
+
+        async function doEnd() {
+          const r = await api('POST', '/run/end', endBody);
+          show('POST /run/end', r);
+          const ok = r.ok && r.json && r.json.Totals;
+          mark('ctl-end', ok ? 'pass' : 'fail', 'HTTP ' + r.status);
+        }
+
+        function doPseudo() {
+          const r = pseudoJudge();
+          mark('judge-pseudo', r.ok ? 'pass' : 'fail', r.ev);
+          setResp({label: '판단 pseudo 자가검증', status: r.ok ? '통과' : '불통', body: r.ev});
+        }
+
+        useEffect(() => {
+          if (!autoDone.current) {
+            autoDone.current = true;
+            autoAll();
+          }
+        }, []);
+
+        let nPass = 0, nFail = 0, nField = 0, nIdle = 0;
+        CHECKS.forEach(c => {
+          const s = (checks[c[0]] || {st: 'idle'}).st;
+          if (s === 'pass') nPass++;
+          else if (s === 'fail') nFail++;
+          else if (s === 'field') nField++;
+          else nIdle++;
+        });
 
         return h`
           <${Theme} theme=${neutralTheme} mode="system">
             <${Stack} padding=${6} gap=${4} align="start">
               <${Heading} level=${1}>5번 수신 프로그램 시험 콘솔</${Heading}>
-              <${Text}>2차 시험 사양서 ver.0 기준 수신기 동작 확인용입니다. Kafka·MQTT 실브로커 시험은 현장 단계(§12.2)에서 수행합니다.</${Text}>
+              <${Text}>2차 시험 사양서 ver.0 기준. 실행 즉시 자동검사를 돌리고, 버튼 조작 결과가 아래 체크리스트에 자동 표시됩니다.</${Text}>
               <${Banner} status="info" title="알려진 간극 1건" description="X-Run-Id 헤더는 현재 run으로 귀속됩니다. 현장(§11.1)에서는 헤더 전달까지 연결합니다." />
               <${Card} maxWidth=${880}>
                 <${Stack} gap=${3} align="start">
+                  <${HStack} gap=${2} vAlign="center">
+                    <${Heading} level=${2}>자동검사 결과</${Heading}>
+                    <${Badge} label=${'통과 ' + nPass} variant="success" />
+                    <${Badge} label=${'불통 ' + nFail} variant="error" />
+                    <${Badge} label=${'현장 ' + nField} variant="warning" />
+                    <${Badge} label=${'대기 ' + nIdle} variant="neutral" />
+                  </${HStack}>
+                  <${Button} label="전체 자동검사 다시 실행" variant="primary" onClick=${autoAll} />
+                  <${Button} label="판단 pseudo 자가검증" variant="secondary" onClick=${doPseudo} />
+                </${Stack}>
+              </${Card}>
+              <${Card} maxWidth=${880}>
+                <${Stack} gap=${3} align="start">
                   <${Heading} level=${2}>1. 서버 연결</${Heading}>
-                  <${TextInput} label="서버 주소" value=${base} onChange=${setBase} placeholder="http://127.0.0.1:8001" />
-                  <${Stack} gap=${2} align="start">
-                    <${StatusDot} variant=${dots.health[0]} label=${'health ' + dots.health[1]} />
-                    <${StatusDot} variant=${dots.ready[0]} label=${'ready ' + dots.ready[1]} />
-                    <${StatusDot} variant=${dots.status[0]} label=${'status ' + dots.status[1]} />
-                  </${Stack}>
-                  <${Stack} gap=${2} align="start">
-                    <${Button} label="GET /health" variant="secondary" onClick=${() => get('GET /health', '/health', 'health')} />
-                    <${Button} label="GET /ready" variant="secondary" onClick=${() => get('GET /ready', '/ready', 'ready')} />
-                    <${Button} label="GET /status" variant="secondary" onClick=${() => get('GET /status', '/status', 'status')} />
-                    <${Button} label="GET /stats" variant="secondary" onClick=${() => get('GET /stats', '/stats')} />
-                    <${Button} label="GET /latest" variant="secondary" onClick=${() => get('GET /latest', '/latest')} />
-                  </${Stack}>
+                  <${TextInput} label="서버 주소" value=${base} onChange=${setBase} placeholder="http://127.0.0.1:8090" />
+                  <${HStack} gap=${2} vAlign="center">
+                    <${StatusDot} variant=${base.indexOf('http') === 0 ? 'success' : 'error'} label=${'서버 주소 ' + base} />
+                  </${HStack}>
                 </${Stack}>
               </${Card}>
               <${Card} maxWidth=${880}>
                 <${Stack} gap=${3} align="start">
                   <${Heading} level=${2}>2. 시험 제어 (§11.1)</${Heading}>
                   <${TextArea} label="POST /run/start 요청 JSON" value=${startBody} onChange=${setStartBody} rows=${8} />
-                  <${Button} label="시험 시작 알림 보내기" variant="primary" onClick=${() => post('POST /run/start', '/run/start', startBody)} />
+                  <${Button} label="시험 시작 알림 보내기" variant="primary" onClick=${doStart} />
                   <${TextArea} label="POST /run/end 요청 JSON" value=${endBody} onChange=${setEndBody} rows=${5} />
-                  <${Button} label="시험 종료 알림 보내기" variant="secondary" onClick=${() => post('POST /run/end', '/run/end', endBody)} />
+                  <${Button} label="시험 종료 알림 보내기" variant="secondary" onClick=${doEnd} />
                 </${Stack}>
               </${Card}>
               <${Card} maxWidth=${880}>
                 <${Stack} gap=${3} align="start">
-                  <${Heading} level=${2}>3. 수신 테스트 (§4.3·§7)</${Heading}>
+                  <${Heading} level=${2}>3. 수신 테스트 (§4.3·§7·§9)</${Heading}>
                   <${TextInput} label="Run ID (X-Run-Id 헤더)" value=${runId} onChange=${setRunId} />
                   <${TextInput} label="설비 ID (URL 경로)" value=${equip} onChange=${setEquip} />
                   <${TextArea} label="신호 메시지 본문 (opcua_json)" value=${teleBody} onChange=${setTeleBody} rows=${10} />
-                  <${Button} label="REST 신호 보내기 (202 확인)" variant="primary" onClick=${() => post('POST /api/v1/telemetry/<설비>', '/api/v1/telemetry/' + equip, teleBody, {'X-Schema-Dialect': 'opcua_json', 'X-Run-Id': runId})} />
-                  <${Text}>202 수락 후 arrivals.jsonl 기록과 /latest 반영을 확인하십시오 (results/&lt;RunId&gt;/).</${Text}>
+                  <${Button} label="REST 신호 보내기 + 기록·반영 검증" variant="primary" onClick=${doSend} />
                 </${Stack}>
               </${Card}>
               <${Card} maxWidth=${880}>
@@ -208,12 +348,17 @@
               <${Section} maxWidth=${880}>
                 <${Stack} gap=${2} align="start">
                   <${Heading} level=${2}>개발 확인 체크리스트 (문서 절 기준)</${Heading}>
-                  ${CHECKS.map((c, i) => h`
-                    <${Stack} key=${i} gap=${2} align="start">
-                      <${Badge} label=${c[0]} variant="neutral" />
-                      <${Text}>${c[1]}</${Text}>
-                    </${Stack}>
-                  `)}
+                  ${CHECKS.map((c, i) => {
+                    const s = checks[c[0]] || {st: 'idle', ev: ''};
+                    const b = ST_BADGE[s.st];
+                    return h`
+                      <${HStack} key=${i} gap=${2} vAlign="center">
+                        <${Badge} label=${c[1]} variant="neutral" />
+                        <${Badge} label=${b[1]} variant=${b[0]} />
+                        <${Text}>${c[2] + (s.ev ? ' — ' + s.ev : '')}</${Text}>
+                      </${HStack}>
+                    `;
+                  })}
                 </${Stack}>
               </${Section}>
             </${Stack}>

@@ -132,6 +132,16 @@ class ReceiverService:
         # TODO(판단 연동): arrival 순서로 Bucket.feed → 닫힌 묶음 summarize →
         # RefJudge.bundle/tick/immediate → events.jsonl·bundles.jsonl 기록,
         # 최신값표 갱신, 적재큐 전달. 채점 게이트: judge2 compare 종료코드 0.
+        # 최신값표는 판단과 무관하게 매 신호 갱신한다 (7절).
+        unit = body.get("EquipmentId")
+        node = body.get("Node") or {}
+        if unit:
+            entry = self.latest.setdefault(unit, {"State": "UNKNOWN", "Last": {}})
+            if node.get("SignalId") == "equipment_state":
+                entry["State"] = node.get("Value", entry["State"])
+            elif node.get("SignalId"):
+                entry["Last"][node["SignalId"]] = [node.get("Value"),
+                                                   node.get("SourceTimestamp")]
         self._write_jsonl("arrivals.jsonl", {
             "MessageId": body.get("MessageId"),
             "EquipmentId": body.get("EquipmentId"),
