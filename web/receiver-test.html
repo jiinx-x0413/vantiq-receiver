@@ -196,6 +196,8 @@
 
         async function autoAll() {
           setResp({label: '자동검사', status: '실행 중…', body: ''});
+          mark('judge-real', 'field', '참조 zip의 judge2로 실행');
+          mark('field-steps', 'field', '현장 브로커·송신기 필요');
           const h = await api('GET', '/health');
           show('GET /health', h);
           mark('srv-health', h.ok ? 'pass' : 'fail', 'HTTP ' + h.status);
@@ -224,8 +226,7 @@
             ['cfg-rules', 'cfg-ref', 'rec-dir', 'net-sk', 'net-sm', 'net-ek', 'net-em', 'ingest-lane', 'db-conn'].forEach(id => mark(id, 'fail', 'HTTP ' + c.status));
             show('GET /checks', c);
           }
-          mark('judge-real', 'field', '참조 zip의 judge2로 실행');
-          mark('field-steps', 'field', '현장 브로커·송신기 필요');
+          mark('judge-pseudo', 'idle', '');
           setResp(prev => ({label: prev.label, status: prev.status, body: prev.body}));
         }
 
@@ -293,66 +294,78 @@
 
         return h`
           <${Theme} theme=${neutralTheme} mode="system">
-            <${Stack} padding=${6} gap=${4} align="start">
+            <${Stack} padding=${6} gap=${4} align="stretch">
               <${Heading} level=${1}>5번 수신 프로그램 시험 콘솔</${Heading}>
               <${Text}>2차 시험 사양서 ver.0 기준. 실행 즉시 자동검사를 돌리고, 버튼 조작 결과가 아래 체크리스트에 자동 표시됩니다.</${Text}>
               <${Banner} status="info" title="알려진 간극 1건" description="X-Run-Id 헤더는 현재 run으로 귀속됩니다. 현장(§11.1)에서는 헤더 전달까지 연결합니다." />
-              <${Card} maxWidth=${880}>
-                <${Stack} gap=${3} align="start">
-                  <${HStack} gap=${2} vAlign="center">
+              <${Card} width="100%" maxWidth=${1200}>
+                <${Stack} gap=${3} align="stretch">
+                  <${HStack} gap=${2} vAlign="center" wrap="wrap">
                     <${Heading} level=${2}>자동검사 결과</${Heading}>
                     <${Badge} label=${'통과 ' + nPass} variant="success" />
                     <${Badge} label=${'불통 ' + nFail} variant="error" />
                     <${Badge} label=${'현장 ' + nField} variant="warning" />
                     <${Badge} label=${'대기 ' + nIdle} variant="neutral" />
                   </${HStack}>
-                  <${Button} label="전체 자동검사 다시 실행" variant="primary" onClick=${autoAll} />
-                  <${Button} label="판단 pseudo 자가검증" variant="secondary" onClick=${doPseudo} />
-                </${Stack}>
-              </${Card}>
-              <${Card} maxWidth=${880}>
-                <${Stack} gap=${3} align="start">
-                  <${Heading} level=${2}>1. 서버 연결</${Heading}>
-                  <${TextInput} label="서버 주소" value=${base} onChange=${setBase} placeholder="http://127.0.0.1:8090" />
-                  <${HStack} gap=${2} vAlign="center">
-                    <${StatusDot} variant=${base.indexOf('http') === 0 ? 'success' : 'error'} label=${'서버 주소 ' + base} />
+                  <${HStack} gap=${2} vAlign="center" wrap="wrap">
+                    <${Button} label="전체 자동검사 다시 실행" variant="primary" onClick=${autoAll} />
+                    <${Button} label="판단 pseudo 자가검증" variant="secondary" onClick=${doPseudo} />
                   </${HStack}>
                 </${Stack}>
               </${Card}>
-              <${Card} maxWidth=${880}>
-                <${Stack} gap=${3} align="start">
-                  <${Heading} level=${2}>2. 시험 제어 (§11.1)</${Heading}>
-                  <${TextArea} label="POST /run/start 요청 JSON" value=${startBody} onChange=${setStartBody} rows=${8} />
-                  <${Button} label="시험 시작 알림 보내기" variant="primary" onClick=${doStart} />
-                  <${TextArea} label="POST /run/end 요청 JSON" value=${endBody} onChange=${setEndBody} rows=${5} />
-                  <${Button} label="시험 종료 알림 보내기" variant="secondary" onClick=${doEnd} />
+              <${Stack} direction="horizontal" gap=${4} align="start" wrap="wrap">
+                <${Stack} gap=${4} align="stretch" width="100%" maxWidth=${560}>
+                  <${Card} width="100%">
+                    <${Stack} gap=${3} align="stretch">
+                      <${Heading} level=${2}>1. 서버 연결</${Heading}>
+                      <${TextInput} width="100%" label="서버 주소" value=${base} onChange=${setBase} placeholder="http://127.0.0.1:8090" />
+                      <${HStack} gap=${2} vAlign="center" wrap="wrap">
+                        <${StatusDot} variant=${base.indexOf('http') === 0 ? 'success' : 'error'} label=${'서버 주소 ' + base} />
+                      </${HStack}>
+                      <${HStack} gap=${2} vAlign="center" wrap="wrap">
+                        <${Button} label="GET /health" variant="secondary" onClick=${() => get('GET /health', '/health', 'health')} />
+                        <${Button} label="GET /ready" variant="secondary" onClick=${() => get('GET /ready', '/ready', 'ready')} />
+                        <${Button} label="GET /status" variant="secondary" onClick=${() => get('GET /status', '/status', 'status')} />
+                        <${Button} label="GET /stats" variant="secondary" onClick=${() => get('GET /stats', '/stats')} />
+                        <${Button} label="GET /latest" variant="secondary" onClick=${() => get('GET /latest', '/latest')} />
+                      </${HStack}>
+                    </${Stack}>
+                  </${Card}>
+                  <${Card} width="100%">
+                    <${Stack} gap=${3} align="stretch">
+                      <${Heading} level=${2}>2. 시험 제어 (§11.1)</${Heading}>
+                      <${TextArea} width="100%" label="POST /run/start 요청 JSON" value=${startBody} onChange=${setStartBody} rows=${8} />
+                      <${Button} label="시험 시작 알림 보내기" variant="primary" onClick=${doStart} />
+                      <${TextArea} width="100%" label="POST /run/end 요청 JSON" value=${endBody} onChange=${setEndBody} rows=${5} />
+                      <${Button} label="시험 종료 알림 보내기" variant="secondary" onClick=${doEnd} />
+                    </${Stack}>
+                  </${Card}>
+                  <${Card} width="100%">
+                    <${Stack} gap=${3} align="stretch">
+                      <${Heading} level=${2}>3. 수신 테스트 (§4.3·§7·§9)</${Heading}>
+                      <${TextInput} width="100%" label="Run ID (X-Run-Id 헤더)" value=${runId} onChange=${setRunId} />
+                      <${TextInput} width="100%" label="설비 ID (URL 경로)" value=${equip} onChange=${setEquip} />
+                      <${TextArea} width="100%" label="신호 메시지 본문 (opcua_json)" value=${teleBody} onChange=${setTeleBody} rows=${10} />
+                      <${Button} label="REST 신호 보내기 + 기록·반영 검증" variant="primary" onClick=${doSend} />
+                    </${Stack}>
+                  </${Card}>
+                  <${Card} width="100%">
+                    <${Stack} gap=${2} align="stretch">
+                      <${Heading} level=${2}>응답</${Heading}>
+                      <${Badge} label=${resp.label} variant="info" />
+                      <${Text}>${resp.status}</${Text}>
+                      <${TextArea} width="100%" label="응답 본문" value=${resp.body} isReadOnly=${true} rows=${12} />
+                    </${Stack}>
+                  </${Card}>
                 </${Stack}>
-              </${Card}>
-              <${Card} maxWidth=${880}>
-                <${Stack} gap=${3} align="start">
-                  <${Heading} level=${2}>3. 수신 테스트 (§4.3·§7·§9)</${Heading}>
-                  <${TextInput} label="Run ID (X-Run-Id 헤더)" value=${runId} onChange=${setRunId} />
-                  <${TextInput} label="설비 ID (URL 경로)" value=${equip} onChange=${setEquip} />
-                  <${TextArea} label="신호 메시지 본문 (opcua_json)" value=${teleBody} onChange=${setTeleBody} rows=${10} />
-                  <${Button} label="REST 신호 보내기 + 기록·반영 검증" variant="primary" onClick=${doSend} />
-                </${Stack}>
-              </${Card}>
-              <${Card} maxWidth=${880}>
-                <${Stack} gap=${2} align="start">
-                  <${Heading} level=${2}>응답</${Heading}>
-                  <${Badge} label=${resp.label} variant="info" />
-                  <${Text}>${resp.status}</${Text}>
-                  <${TextArea} label="응답 본문" value=${resp.body} isReadOnly=${true} rows=${12} />
-                </${Stack}>
-              </${Card}>
-              <${Section} maxWidth=${880}>
-                <${Stack} gap=${2} align="start">
-                  <${Heading} level=${2}>개발 확인 체크리스트 (문서 절 기준)</${Heading}>
+                <${Section} width="100%" maxWidth=${640}>
+                  <${Stack} gap=${2} align="stretch">
+                    <${Heading} level=${2}>개발 확인 체크리스트 (문서 절 기준)</${Heading}>
                   ${CHECKS.map((c, i) => {
                     const s = checks[c[0]] || {st: 'idle', ev: ''};
                     const b = ST_BADGE[s.st];
                     return h`
-                      <${HStack} key=${i} gap=${2} vAlign="center">
+                      <${HStack} key=${i} gap=${2} vAlign="center" wrap="wrap">
                         <${Badge} label=${c[1]} variant="neutral" />
                         <${Badge} label=${b[1]} variant=${b[0]} />
                         <${Text}>${c[2] + (s.ev ? ' — ' + s.ev : '')}</${Text}>
@@ -361,6 +374,7 @@
                   })}
                 </${Stack}>
               </${Section}>
+              </${Stack}>
             </${Stack}>
           </${Theme}>
         `;

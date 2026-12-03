@@ -59,7 +59,7 @@ def run_stats():
     return get_composition().stats()
 
 
-def _tcp_open(host: str, port: int, timeout: float = 0.8) -> bool:
+def _tcp_open(host: str, port: int, timeout: float = 0.6) -> bool:
     import socket
 
     try:
@@ -114,20 +114,28 @@ def run_checks():
     backend = os.getenv("DATABASE", "postgres")
     target = {"host": "127.0.0.1", "port": 9042} if backend == "cassandra" \
         else {"host": "localhost", "port": 5432}
-    out["db"] = {"backend": backend, **target,
-                 "reachable": _tcp_open(target["host"], target["port"])}
-
     sender = os.getenv("SENDER", "192.168.0.11")
     edge = os.getenv("EDGE", "192.168.0.13")
+    # 5곳 동시 프로브 (순차 대기를 없앤다).
+    from concurrent.futures import ThreadPoolExecutor
+
+    probes = {"db": (target["host"], target["port"]),
+              "sk": (sender, 9092), "sm": (sender, 1883),
+              "ek": (edge, 9092), "em": (edge, 1883)}
+    opened: dict = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {k: pool.submit(_tcp_open, h, p) for k, (h, p) in probes.items()}
+        for k, f in futs.items():
+            try:
+                opened[k] = bool(f.result(timeout=5))
+            except Exception:
+                opened[k] = False
+    out["db"] = {"backend": backend, **target, "reachable": opened["db"]}
     out["brokers"] = {
-        "sender_kafka": {"host": sender, "port": 9092,
-                         "open": _tcp_open(sender, 9092)},
-        "sender_mqtt": {"host": sender, "port": 1883,
-                        "open": _tcp_open(sender, 1883)},
-        "edge_kafka": {"host": edge, "port": 9092,
-                       "open": _tcp_open(edge, 9092)},
-        "edge_mqtt": {"host": edge, "port": 1883,
-                      "open": _tcp_open(edge, 1883)},
+        "sender_kafka": {"host": sender, "port": 9092, "open": opened["sk"]},
+        "sender_mqtt": {"host": sender, "port": 1883, "open": opened["sm"]},
+        "edge_kafka": {"host": edge, "port": 9092, "open": opened["ek"]},
+        "edge_mqtt": {"host": edge, "port": 1883, "open": opened["em"]},
     }
 
     comp = get_composition()
