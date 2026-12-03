@@ -1,0 +1,16 @@
+version: '0.1'
+events:
+  E-D1:
+    signal: equipment_state
+    states: [PRODUCTIVE, STANDBY, ENGINEERING, SCHEDULED_DOWN, UNSCHEDULED_DOWN, NON_SCHEDULED]
+    severity: INFO
+    actions: [SET_STATE_COLOR]
+    text: '{value}'
+  E-D2:
+    signals:
+      - {type: wet_clean_bench, signal: leak_pan_state, alarm_value: true}
+      - {type: utility_upw_skid, signal: leak_detected, alarm_value: true}
+      - {type: utility_gas_cabinet, signal: leak_detected, alarm_value: true}
+      - {type: utility_pump, signal: seal_leak_state, alarm_value: true}
+    alarm: {severity: CRITICAL, actions: [HIGHLIGHT_ALARM, NOTIFY], text: '{unit} {signal} 알람'}
+    normal: {severity: INFO, actions: [CLEAR_ALARM], text: '{unit} {signal} 알람 해제'}

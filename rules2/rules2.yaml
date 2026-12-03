@@ -1,0 +1,90 @@
+version: '0.1'
+rules:
+  R-X1:
+    kind: cross
+    cause: {type: utility_chiller, signal: supply_water_temperature_c, op: gt, threshold: 24.0}
+    effect: {type: etch_chamber, signal: chamber_wall_temperature_c, op: gt, threshold: 50.0}
+    consecutive: 6
+    min_affected: 3
+    window_s: 60
+    clear_hold_s: 30
+    severity: CRITICAL
+    raised: [HIGHLIGHT_CAUSE, SHOW_AFFECTED, NOTIFY]
+    cleared: [CLEAR_HIGHLIGHT, NOTIFY]
+    text: '냉각기 {unit} 이상: 영향 식각 {n}대'
+    clear_text: '냉각기 {unit} 이상 해제'
+  R-X2:
+    kind: cross
+    cause: {type: utility_upw_skid, signal: supply_pressure_kpa, op: lt, threshold: 300.0}
+    effect: {type: wet_clean_bench, signal: diw_flow_l_min, op: lt, threshold: 8.0}
+    consecutive: 6
+    min_affected: 3
+    window_s: 60
+    clear_hold_s: 30
+    severity: CRITICAL
+    raised: [HIGHLIGHT_CAUSE, SHOW_AFFECTED, NOTIFY]
+    cleared: [CLEAR_HIGHLIGHT, NOTIFY]
+    text: '초순수 설비 {unit} 이상: 영향 세정 {n}대'
+    clear_text: '초순수 설비 {unit} 이상 해제'
+  R-S1:
+    kind: statistics
+    cause: {type: etch_chamber, signal: esc_temperature_c}
+    statistic: last_minus_mean
+    window_count: 60
+    threshold: 3.0
+    consecutive: 3
+    clear_hold_s: 30
+    severity: WARNING
+    raised: [HIGHLIGHT, NOTIFY]
+    cleared: [CLEAR_HIGHLIGHT]
+    text: '식각 {unit} 온도 급상승: 평균 대비 +{stat:.3f} ℃'
+    clear_text: '식각 {unit} 온도 급상승 해제'
+  R-S2:
+    kind: statistics
+    cause: {type: cmp_polisher, signal: motor_vibration_rms_mm_s}
+    statistic: population_std
+    window_count: 60
+    threshold: 0.3
+    consecutive: 3
+    clear_hold_s: 30
+    severity: WARNING
+    raised: [HIGHLIGHT, NOTIFY]
+    cleared: [CLEAR_HIGHLIGHT]
+    text: 'CMP {unit} 진동 산포 증가: σ {stat:.3f} mm/s'
+    clear_text: 'CMP {unit} 진동 산포 증가 해제'
+  R-T1:
+    kind: time
+    signal: equipment_state
+    from: PRODUCTIVE
+    to: UNSCHEDULED_DOWN
+    hold_s: 120
+    clear_on: transition
+    severity: CRITICAL
+    raised: [HIGHLIGHT, NOTIFY]
+    cleared: [CLEAR_HIGHLIGHT]
+    text: '{unit} 비정상 정지 {minutes:g}분 미복구'
+    clear_text: '{unit} 비정상 정지 해제'
+  R-T2:
+    kind: time
+    signal: equipment_state
+    suppress_state: SCHEDULED_DOWN
+    clear_reason: MAINTENANCE
+    raised: []
+    cleared: []
+  R-T3:
+    kind: time
+    signal: any_arrival
+    gap_s: 3
+    clear_on: source_at_or_after_decision
+    severity: WARNING
+    raised: [MARK_NO_SIGNAL, NOTIFY]
+    cleared: [CLEAR_NO_SIGNAL]
+    text: '{unit} 신호 없음 ({seconds:g}초)'
+    clear_text: '{unit} 신호 수신 재개'
+  R-T4:
+    kind: time
+    signal: equipment_state
+    return_state: PRODUCTIVE
+    grace_s: 60
+    raised: []
+    cleared: []

@@ -1,0 +1,80 @@
+{
+  "connection": {
+    "contact_points": ["127.0.0.1"],
+    "port": 9042,
+    "local_dc": "datacenter1",
+    "username": "",
+    "password_env": "",
+    "connect_timeout_seconds": 5.0,
+    "request_timeout_seconds": 10.0,
+    "consistency": "LOCAL_QUORUM"
+  },
+  "session": {
+    "max_concurrent_operations": 64,
+    "max_operations_per_second": 0.0,
+    "acquire_timeout_seconds": 5.0
+  },
+  "schema": {
+    "keyspace": "relay",
+    "create_if_missing": true,
+    "replication_strategy": "NetworkTopologyStrategy",
+    "replication_factor": 1,
+    "durable_writes": true,
+    "tables": [
+      {
+        "name": "telemetry_by_batch",
+        "create_if_missing": true,
+        "columns": [
+          {"name": "batch_id", "type": "TEXT", "partition_key": true},
+          {"name": "batch_index", "type": "INT", "clustering": true, "order": "ASC"},
+          {"name": "payload", "type": "TEXT"},
+          {"name": "equipment_id", "type": "TEXT"},
+          {"name": "equipment_type", "type": "TEXT"},
+          {"name": "signal_id", "type": "TEXT"},
+          {"name": "event_time", "type": "BIGINT"},
+          {"name": "seq", "type": "BIGINT"},
+          {"name": "message_id", "type": "TEXT"},
+          {"name": "value_text", "type": "TEXT"},
+          {"name": "unit", "type": "TEXT"},
+          {"name": "quality", "type": "TEXT"},
+          {"name": "source", "type": "TEXT"}
+        ],
+        "options": {
+          "compaction": "{'class': 'LeveledCompactionStrategy'}",
+          "gc_grace_seconds": 86400
+        }
+      },
+      {
+        "name": "message_dedup",
+        "create_if_missing": true,
+        "columns": [
+          {"name": "message_id", "type": "TEXT", "partition_key": true},
+          {"name": "batch_id", "type": "TEXT"},
+          {"name": "first_seen", "type": "TIMESTAMP"}
+        ],
+        "options": {
+          "default_time_to_live": 2592000,
+          "gc_grace_seconds": 86400
+        }
+      }
+    ]
+  },
+  "storage": {
+    "batch_size": 5000,
+    "dedup_lwt": true
+  },
+  "load": {
+    "fetch_page_size": 5000,
+    "query_timeout_seconds": 10.0
+  },
+  "retry": {
+    "max_attempts": 5,
+    "initial_delay_ms": 200,
+    "max_delay_ms": 2000,
+    "backoff_multiplier": 2.0
+  },
+  "error_handling": {
+    "failure_policy": "raise",
+    "allow_forward_without_db": false
+  }
+}

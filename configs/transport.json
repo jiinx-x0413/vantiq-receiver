@@ -1,0 +1,37 @@
+{
+  "batch": {
+    "min_count": 50,
+    "max_count": 500,
+    "chunk_bytes": 262144,
+    "body_cap": 524288
+  },
+  "concurrency": {
+    "semaphore": 128
+  },
+  "rate": {
+    "rps": 1500,
+    "bucket": 3000
+  },
+  "queue": {
+    "max_depth": 500000,
+    "ttl_s": 30
+  },
+  "retry": {
+    "max_attempts": 5,
+    "base_ms": 200
+  },
+  "timeouts": {
+    "request_s": 5,
+    "drain_s": 5
+  },
+  "ingest": {
+    "batch_window_ms": 20
+  },
+  "http": {
+    "max_connections": 160,
+    "keepalive_connections": 128
+  },
+  "logging": {
+    "summary_interval_s": 5
+  }
+}

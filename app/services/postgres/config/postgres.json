@@ -1,0 +1,73 @@
+{
+  "connection": {
+    "host": "localhost",
+    "port": 5432,
+    "database": "relay",
+    "username": "relay_svc",
+    "password_env": "POSTGRES_PASSWORD",
+    "connect_timeout_seconds": 5.0,
+    "sslmode": "prefer",
+    "admin_database": "postgres",
+    "admin_username": "postgres",
+    "admin_password_env": "POSTGRES_ADMIN_PASSWORD",
+    "create_database_if_missing": true
+  },
+  "pool": {
+    "min_size": 4,
+    "max_size": 32,
+    "command_timeout_seconds": 30.0,
+    "max_queries": 10000,
+    "max_inactive_connection_lifetime": 300.0
+  },
+  "concurrency": {
+    "max_concurrent_operations": 32,
+    "max_operations_per_second": 5000.0,
+    "acquire_timeout_seconds": 5.0
+  },
+  "schema": {
+    "schema_name": "telemetry",
+    "table_name": "points",
+    "create_if_missing": true,
+    "columns": [
+      {"name": "batch_id", "type": "TEXT", "nullable": false},
+      {"name": "batch_index", "type": "INTEGER", "nullable": false},
+      {"name": "equipment_id", "type": "TEXT", "nullable": false},
+      {"name": "equipment_type", "type": "TEXT", "nullable": false},
+      {"name": "signal_id", "type": "TEXT", "nullable": false},
+      {"name": "event_time", "type": "BIGINT", "nullable": false},
+      {"name": "seq", "type": "INTEGER", "nullable": false},
+      {"name": "message_id", "type": "TEXT", "nullable": false, "unique": true},
+      {"name": "value", "type": "TEXT", "nullable": false},
+      {"name": "unit", "type": "TEXT", "nullable": true},
+      {"name": "quality", "type": "TEXT", "nullable": false},
+      {"name": "source", "type": "TEXT", "nullable": false},
+      {"name": "payload", "type": "JSONB", "nullable": true}
+    ],
+    "indexes": [
+      {"name": "ix_points_batch", "columns": ["batch_id", "batch_index"]}
+    ]
+  },
+  "storage": {
+    "batch_size": 5000,
+    "insert_strategy": "copy",
+    "store_raw_payload": true,
+    "batch_id_column": "batch_id",
+    "batch_index_column": "batch_index",
+    "payload_column": "payload"
+  },
+  "load": {
+    "fetch_batch_size": 5000,
+    "order_by": "batch_index ASC",
+    "query_timeout_seconds": 5.0
+  },
+  "retry": {
+    "max_attempts": 5,
+    "initial_delay_ms": 200,
+    "max_delay_ms": 2000,
+    "backoff_multiplier": 2.0
+  },
+  "error_handling": {
+    "failure_policy": "raise",
+    "allow_forward_without_db": false
+  }
+}

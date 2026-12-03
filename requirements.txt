@@ -1,0 +1,18 @@
+fastapi
+uvicorn[standard]
+httpx
+pydantic>=2
+pydantic-settings
+PyYAML
+kafka-python
+# confluent-kafka pinned: 2.12.2 ships Windows wheels; kafka-python stays default.
+confluent-kafka==2.12.2
+paho-mqtt
+asyncpg
+# orjson: fast path for gateway parse + batch sizing + ingest payload.
+orjson
+# cassandra-driver: required at install for the Cassandra backend.
+# The import stays lazy (client connects only on initialize), so
+# postgres-only deployments never load the driver at runtime.
+# (Single requirements file: no extras mechanism exists in this repo.)
+cassandra-driver

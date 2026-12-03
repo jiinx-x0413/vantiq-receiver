@@ -1,0 +1,881 @@
+# ========================================================================
+# Mock 송신기 설정 — MES PoC Telemetry (Kafka / MQTT / REST)
+# ========================================================================
+# mock-sender/build_config.py가 sensor-data/ 의 md 파일을 읽어 만든 파일입니다.
+# 직접 고치지 말고 md를 고친 뒤 다시 만드세요:  python mock-sender/build_config.py
+#
+# [문서] 저장소 문서에 적힌 값
+# [가정] 문서에 없어서 임시로 정한 값. 확인 후 바꾸세요
+# TODO   문서에 없어서 채워야 하는 값. 비어 있으면 보낼 수 없습니다
+#
+# 주의: mock 기본값을 그대로 보내면 아래 event-policies 규칙의 조건이 이미 성립합니다.
+#   - DIE_SAW_SINGLE [WARNING] cutting_force_n > 15.0 (기본값 100.0)
+#   - ETCH_CHAMBER_SINGLE [WARNING] esc_temperature_c > 45.0 (기본값 60.0)
+#   - OHT_VEHICLE_EVENT [CRITICAL] safety_stop_state == true (기본값 true)
+#   - UTILITY_CHILLER_SINGLE [WARNING] supply_pressure_kpa < 250.0 (기본값 25.0)
+#   - UTILITY_PUMP_SINGLE [WARNING] discharge_pressure_kpa < 200.0 (기본값 25.0)
+#   - UTILITY_SCRUBBER_SINGLE [WARNING] reagent_tank_level_pct < 20.0 (기본값 1.0)
+#   - UTILITY_UPW_SKID_SINGLE [WARNING] supply_pressure_kpa < 300.0 (기본값 25.0)
+
+schema_version: '1.0'
+
+# TODO 접속 정보: broker·서버 주소와 인증 방식이 문서에 없습니다
+endpoints:
+  kafka: {bootstrap_servers: null}
+  mqtt: {broker_url: null, protocol_version: 5}  # [가정] header를 properties에 실으므로 MQTT 5
+  rest: {base_url: null}
+
+defaults:
+  dialect: opcua_json  # [가정] 기기별 형식 배정이 문서에 없음. 프로토콜 페이지 예시 header 값. 기기별로 바꾸려면 equipment.<유형>.dialect 추가
+  instances: representative_only  # [가정] 대표 기기 1대만. 나머지 기기 ID(644대)는 카탈로그가 있어야 함
+  value_mode: static  # [가정] signals[].mock 값을 그대로 보냄. 값 변동 규칙은 문서에 없음
+  sequence_scope: per_equipment  # [가정] 기기마다 1부터 시작해 메시지 1개당 1씩 증가. 문서에 규칙 없음
+  event_initial_send: true  # [가정] 시작할 때 이벤트 signal의 현재 값을 1번 보냄
+
+# [문서] 메시지 규칙
+message_rules:
+  one_message_per_signal: true  # signal 하나 = 메시지 하나
+  message_id: uuid4  # 문서 예시의 MOCK-...-0001 은 자리표시
+  timestamp: {source: generation_time_utc, format: 'YYYY-MM-DDTHH:mm:ss.SSSZ'}  # 수신 시각이 아니라 원본 생성 시각
+  event_signals: send_on_occurrence  # profile이 event인 signal은 일이 생기면 즉시
+  latency: receive_time - send_time  # 공식 측정 지표는 통신 지연시간
+
+# 템플릿의 {..} 자리 이름. typed_placeholders의 자리는 문자열이 아니라 원래 타입(숫자·불리언·null)으로 채움
+placeholders:
+  message_id: 메시지 ID. 보낼 때마다 새 UUIDv4
+  timestamp: '원본 생성 시각. UTC, 밀리초 3자리 (예: 2026-10-31T00:00:00.100Z)'
+  seq: sequence 번호. vendor_a_flat_json, vendor_b_nested_json만 사용
+  equipment_id: '기기 ID (예: CMP_001)'
+  equipment_type: '설비 유형 (예: cmp_polisher)'
+  EQUIPMENT_TYPE: '설비 유형 대문자 (예: CMP_POLISHER)'
+  zone: '기기가 있는 공정 구역 (예: LITHO_1)'
+  zone_lower: '공정 구역 소문자 (예: litho_1)'
+  signal_id: 'signal ID (예: platen_speed_rpm)'
+  SIGNAL_ID: 'signal ID 대문자 (예: PLATEN_SPEED_RPM)'
+  signalCamel: 'signal ID lowerCamel (예: platenSpeedRpm)'
+  SignalPascal: 'signal ID UpperCamel (예: PlatenSpeedRpm)'
+  value: 값. value_mode가 static이면 signals[].mock
+  unit: signals[].unit
+  data_type: signals[].type
+  svid: signals[].svid
+  origin: signals[].origin
+  sample_ms: collection_profiles[signals[].profile].sample_ms
+  feature_ms: collection_profiles[signals[].profile].feature_ms
+  publish_ms: collection_profiles[signals[].profile].publish_ms
+  dialect: 보내는 메시지의 JSON 형식 이름
+typed_placeholders: [value, seq, sample_ms, feature_ms, publish_ms]
+
+# [문서] 프로토콜별 전송 형식. 템플릿과 같은 방식으로 {..} 자리를 채움
+transports:
+  Kafka:  # Producer Record의 Value에 JSON. 같은 구역의 기기는 topic을 같이 쓰고 record_key(기기 ID)로 구분
+    protocol: Kafka
+    carrier: Kafka Producer Record
+    topic: fab.telemetry.{zone_lower}
+    record_key: '{equipment_id}'
+    headers:
+      content-type: application/json
+      schema-dialect: '{dialect}'
+  MQTT:  # PUBLISH payload에 JSON
+    protocol: MQTT
+    carrier: MQTT PUBLISH
+    topic: fab/{zone}/{equipment_type}/{equipment_id}/telemetry
+    qos: 1
+    retain: false
+    properties:
+      content-type: application/json
+      schema-dialect: '{dialect}'
+  REST:  # HTTP POST body에 JSON
+    protocol: REST
+    carrier: HTTP POST JSON
+    method: POST
+    path: /api/v1/telemetry/{equipment_id}
+    headers:
+      Content-Type: application/json
+      X-Schema-Dialect: '{dialect}'
+
+# [문서] 수집 프로파일 (event-policies.md 2-6). signal마다 publish_ms 주기로 보냄
+collection_profiles:
+  motion_50ms: {label: Motion, sample_ms: 10, feature_ms: 50, publish_ms: 50}
+  process_100ms: {label: Process Fast, sample_ms: 50, feature_ms: 100, publish_ms: 100}
+  process_250ms: {label: Process Normal, sample_ms: 100, feature_ms: 250, publish_ms: 250}
+  supervisory_1s: {label: Supervisory, sample_ms: 250, feature_ms: 1000, publish_ms: 1000}
+  vibration_feature_1s: {label: 'Vibration Feature (12.8kHz, 1s window)', sample_ms: 0.078125, feature_ms: 1000, publish_ms: 1000}
+  facility_5s: {label: Facility, sample_ms: 1000, feature_ms: 5000, publish_ms: 5000}
+  event: {label: Event (발생 즉시), sample_ms: null, feature_ms: null, publish_ms: event}
+
+# [문서] JSON 형식 5종. template의 {..} 자리를 채우면 sensor-data의 예시와 같은 메시지가 됨
+dialects:
+  opcua_json:  # NodeId · Value · SourceTimestamp · StatusCode · EngineeringUnits (Mock Source Owner: OPCUA_GATEWAY_MOCK)
+    template:
+      MessageId: '{message_id}'
+      EquipmentId: '{equipment_id}'
+      EquipmentType: '{equipment_type}'
+      ProcessZone: '{zone}'
+      Node:
+        NodeId: ns=4;s=Tool/{equipment_type}/{SignalPascal}
+        Value: '{value}'
+        SourceTimestamp: '{timestamp}'
+        StatusCode: Good
+        EngineeringUnits: '{unit}'
+        DataType: '{data_type}'
+        SignalId: '{signal_id}'
+  vendor_a_flat_json:  # 단일 계층 JSON · 대문자 native key (Mock Source Owner: OEM_A_MOCK)
+    template:
+      SOURCE_VENDOR: OEM_A_MOCK
+      MODEL: '{EQUIPMENT_TYPE}'
+      EQUIPMENT_ID: '{equipment_id}'
+      EQUIPMENT_TYPE: '{EQUIPMENT_TYPE}'
+      PROCESS_ZONE: '{zone}'
+      TS_UTC: '{timestamp}'
+      MESSAGE_ID: '{message_id}'
+      SEQ: '{seq}'
+      '{SIGNAL_ID}': '{value}'
+      '{SIGNAL_ID}_UNIT': '{unit}'
+  vendor_b_nested_json:  # equipment / component / sensors 계층 · camelCase 필드명 (Mock Source Owner: OEM_B_MOCK)
+    template:
+      source:
+        vendor: OEM_B_MOCK
+        model: '{EQUIPMENT_TYPE}'
+      equipment:
+        equipmentId: '{equipment_id}'
+        equipmentType: '{equipment_type}'
+        processZone: '{zone}'
+      component:
+        componentId: MAIN
+        sensor:
+          sensorId: '{signalCamel}'
+          value: '{value}'
+          unit: '{unit}'
+          dataType: '{data_type}'
+          quality: SIMULATED
+          origin: '{origin}'
+      messageId: '{message_id}'
+      timestamp: '{timestamp}'
+      sequence: '{seq}'
+  secs_gem_mirror_json:  # CEID · RPT · SVID · DVVAL 형태의 JSON 미러 (Mock Source Owner: SECS_GEM_ADAPTER_MOCK)
+    template:
+      POC_MESSAGE_ID: '{message_id}'
+      EQPID: '{equipment_id}'
+      MODEL: '{EQUIPMENT_TYPE}'
+      EVENT_TIMESTAMP: '{timestamp}'
+      CEID: CEID_POC_TELEMETRY_UPDATE
+      RPT:
+        RPTID: RPT_{EQUIPMENT_TYPE}
+        SV:
+          SVID: '{svid}'
+          DVVAL: '{value}'
+          UNITS: '{unit}'
+          DATA_TYPE: '{data_type}'
+          QUALITY: SIMULATED
+  eda_trace_json:  # DCP · DataSource · Sample Interval · Trace Samples (Mock Source Owner: EDA_COLLECTOR_MOCK)
+    template:
+      messageId: '{message_id}'
+      equipment:
+        equipmentId: '{equipment_id}'
+        equipmentType: '{equipment_type}'
+        processZone: '{zone}'
+      dataCollectionPlan:
+        dcpId: DCP_{EQUIPMENT_TYPE}
+        planVersion: POC-1
+      dataSource:
+        dataSourceId: DS_{SignalPascal}
+        signalId: '{signal_id}'
+        samplePeriodMs: '{sample_ms}'
+        featurePeriodMs: '{feature_ms}'
+        publishPeriodMs: '{publish_ms}'
+        sample:
+          timestamp: '{timestamp}'
+          value: '{value}'
+          unit: '{unit}'
+          quality: SIMULATED
+
+# [문서] 설비 27종. catalog_count는 644대 카탈로그 기준 대수이고, 실제 시험 대수(500/1,000/5,000)는 테스트 설정을 따름
+# signals[]: id, profile(주기), type, unit, mock(기본값), svid(SECS 형식용), origin(vendor_b 형식용)
+equipment:
+
+  # ── cmp_polisher · Chemical Mechanical Planarization (CMP)
+  #    Kafka · topic fab.telemetry.cmp · key CMP_001
+  #    signal 16개: 50ms×4, 100ms×4, 250ms×3, 1s×5 → 대표 1대 초당 137건 (계산값, 이벤트 제외)
+  cmp_polisher:
+    name: Chemical Mechanical Planarization (CMP)
+    protocol: Kafka
+    zones: [CMP]
+    catalog_count: 32
+    usd_asset: cmp_polisher.usda
+    representative: {equipment_id: CMP_001, zone: CMP}
+    signals:
+      - {id: platen_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 90.0, svid: SVID_1001, origin: encoder_feedback}
+      - {id: carrier_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 85.0, svid: SVID_1002, origin: encoder_feedback}
+      - {id: downforce_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1003, origin: load_cell_feedback}
+      - {id: platen_motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1004, origin: drive_feedback}
+      - {id: head_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1005, origin: drive_estimate}
+      - {id: slurry_flow_ml_min, profile: process_100ms, type: float, unit: mL/min, mock: 10.0, svid: SVID_1006, origin: flow_meter}
+      - {id: slurry_pressure_kpa, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1007, origin: pressure_transmitter}
+      - {id: slurry_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 23.0, svid: SVID_1008, origin: RTD_sensor}
+      - {id: slurry_ph, profile: process_250ms, type: float, unit: pH, mock: 7.0, svid: SVID_1009, origin: inline_analyzer}
+      - {id: slurry_conductivity_us_cm, profile: process_250ms, type: float, unit: µS/cm, mock: 0.055, svid: SVID_1010, origin: conductivity_sensor}
+      - {id: slurry_particle_size_nm, profile: supervisory_1s, type: float, unit: nm, mock: 3.0, svid: SVID_1011, origin: inline_particle_analyzer}
+      - {id: filter_dp_kpa, profile: supervisory_1s, type: float, unit: kPa, mock: 25.0, svid: SVID_1012, origin: DP_transmitter}
+      - {id: endpoint_signal_au, profile: process_100ms, type: float, unit: a.u., mock: 1.0, svid: SVID_1013, origin: endpoint_sensor}
+      - {id: removal_rate_nm_min_est, profile: supervisory_1s, type: float, unit: nm/min, mock: 1.0, svid: SVID_1014, origin: virtual_metrology}
+      - {id: motor_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1015, origin: edge_feature}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1016, origin: edge_fft_feature}
+
+  # ── coat_develop_track · Photoresist Coat / Develop Track
+  #    Kafka · topic fab.telemetry.litho_1 · key LITHO_1_002
+  #    signal 12개: 50ms×2, 100ms×4, 250ms×1, 1s×5 → 대표 1대 초당 89건 (계산값, 이벤트 제외)
+  coat_develop_track:
+    name: Photoresist Coat / Develop Track
+    protocol: Kafka
+    zones: [LITHO_1, LITHO_2]
+    catalog_count: 24
+    usd_asset: coat_develop_track.usda
+    representative: {equipment_id: LITHO_1_002, zone: LITHO_1}
+    signals:
+      - {id: spin_speed_actual_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 1200.0, svid: SVID_1001, origin: encoder_feedback}
+      - {id: spin_motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1002, origin: drive_feedback}
+      - {id: dispense_flow_ml_min, profile: process_100ms, type: float, unit: mL/min, mock: 10.0, svid: SVID_1003, origin: flow_meter}
+      - {id: hotplate_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 150.0, svid: SVID_1004, origin: RTD_sensor}
+      - {id: wafer_surface_temp_est_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1005, origin: thermal_model}
+      - {id: track_humidity_pct, profile: supervisory_1s, type: float, unit: '%RH', mock: 45.0, svid: SVID_1006, origin: humidity_sensor}
+      - {id: cup_exhaust_flow_m3_h, profile: supervisory_1s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1007, origin: flow_sensor}
+      - {id: chuck_vacuum_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1008, origin: pressure_sensor}
+      - {id: wafer_centering_error_mm, profile: process_100ms, type: float, unit: mm, mock: 0.05, svid: SVID_1009, origin: vision_derived}
+      - {id: coating_thickness_nm_est, profile: supervisory_1s, type: float, unit: nm, mock: 100.0, svid: SVID_1010, origin: virtual_metrology}
+      - {id: particle_count_m3, profile: supervisory_1s, type: float, unit: count/m³, mock: 3.0, svid: SVID_1011, origin: particle_counter}
+      - {id: transfer_cycle_s, profile: supervisory_1s, type: float, unit: s, mock: 1.0, svid: SVID_1012, origin: controller_derived}
+
+  # ── conveyor_module · FOUP / Material Conveyor Module
+  #    Kafka · topic fab.telemetry.wafer_receive · key WAFER_RECEIVE_002
+  #    signal 13개: 50ms×4, 1s×6, 이벤트×3 → 대표 1대 초당 86건 (계산값, 이벤트 제외)
+  conveyor_module:
+    name: FOUP / Material Conveyor Module
+    protocol: Kafka
+    zones: [WAFER_RECEIVE, AMHS]
+    catalog_count: 14
+    usd_asset: conveyor_module.usda
+    representative: {equipment_id: WAFER_RECEIVE_002, zone: WAFER_RECEIVE}
+    signals:
+      - {id: belt_speed_m_s, profile: motion_50ms, type: float, unit: m/s, mock: 0.8, svid: SVID_1001, origin: encoder_feedback}
+      - {id: roller_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 1200.0, svid: SVID_1002, origin: encoder_feedback}
+      - {id: motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1003, origin: drive_feedback}
+      - {id: motor_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1004, origin: drive_estimate}
+      - {id: bearing_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1005, origin: edge_feature}
+      - {id: bearing_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1006, origin: direct_sensor}
+      - {id: foup_presence, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1007, origin: photoeye}
+      - {id: jam_detected, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1008, origin: logic_derived}
+      - {id: line_occupancy_pct, profile: supervisory_1s, type: float, unit: '%', mock: 1.0, svid: SVID_1009, origin: controller_derived}
+      - {id: throughput_units_min, profile: supervisory_1s, type: float, unit: unit/min, mock: 1.0, svid: SVID_1010, origin: controller_derived}
+      - {id: belt_tracking_offset_mm, profile: supervisory_1s, type: float, unit: mm, mock: 1.0, svid: SVID_1011, origin: position_sensor}
+      - {id: emergency_stop_state, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1012, origin: safety_PLC}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── deposition_cluster · CVD / PVD / ALD Deposition Cluster
+  #    Kafka · topic fab.telemetry.cvd · key CVD_001
+  #    signal 14개: 100ms×6, 250ms×2, 1s×6 → 대표 1대 초당 74건 (계산값, 이벤트 제외)
+  deposition_cluster:
+    name: CVD / PVD / ALD Deposition Cluster
+    protocol: Kafka
+    zones: [CVD, PVD_ALD]
+    catalog_count: 56
+    usd_asset: deposition_cluster.usda
+    representative: {equipment_id: CVD_001, zone: CVD}
+    signals:
+      - {id: chamber_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1001, origin: thermocouple_feedback}
+      - {id: chamber_pressure_pa, profile: process_100ms, type: float, unit: Pa, mock: 25.0, svid: SVID_1002, origin: pressure_gauge}
+      - {id: precursor_flow_sccm, profile: process_100ms, type: float, unit: sccm, mock: 10.0, svid: SVID_1003, origin: MFC_feedback}
+      - {id: rf_power_w, profile: process_100ms, type: float, unit: W, mock: 1250.0, svid: SVID_1004, origin: generator_measurement}
+      - {id: target_voltage_v, profile: process_100ms, type: float, unit: V, mock: 24.0, svid: SVID_1005, origin: power_supply_feedback}
+      - {id: target_current_a, profile: process_100ms, type: float, unit: A, mock: 4.2, svid: SVID_1006, origin: power_supply_feedback}
+      - {id: showerhead_delta_p_pa, profile: process_250ms, type: float, unit: Pa, mock: 1.0, svid: SVID_1007, origin: DP_transmitter}
+      - {id: pump_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1008, origin: edge_feature}
+      - {id: foreline_pressure_pa, profile: process_250ms, type: float, unit: Pa, mock: 25.0, svid: SVID_1009, origin: pressure_sensor}
+      - {id: deposition_rate_nm_min_est, profile: supervisory_1s, type: float, unit: nm/min, mock: 0.05, svid: SVID_1010, origin: virtual_metrology}
+      - {id: film_thickness_nm_est, profile: supervisory_1s, type: float, unit: nm, mock: 100.0, svid: SVID_1011, origin: virtual_metrology}
+      - {id: film_uniformity_pct_est, profile: supervisory_1s, type: float, unit: '%', mock: 98.5, svid: SVID_1012, origin: virtual_metrology}
+      - {id: source_utilization_pct, profile: supervisory_1s, type: float, unit: '%', mock: 1.0, svid: SVID_1013, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── die_bonder · Die Attach / Chip Stacking Bonder
+  #    MQTT · topic fab/DIE_ATTACH/die_bonder/DIE_ATTACH_001/telemetry · QoS 1
+  #    signal 13개: 50ms×4, 100ms×2, 250ms×1, 1s×3, 이벤트×3 → 대표 1대 초당 107건 (계산값, 이벤트 제외)
+  die_bonder:
+    name: Die Attach / Chip Stacking Bonder
+    protocol: MQTT
+    zones: [DIE_ATTACH]
+    catalog_count: 24
+    usd_asset: die_bonder.usda
+    representative: {equipment_id: DIE_ATTACH_001, zone: DIE_ATTACH}
+    signals:
+      - {id: placement_error_x_um, profile: motion_50ms, type: float, unit: µm, mock: 0.05, svid: SVID_1001, origin: vision_encoder_feedback}
+      - {id: placement_error_y_um, profile: motion_50ms, type: float, unit: µm, mock: 0.05, svid: SVID_1002, origin: vision_encoder_feedback}
+      - {id: placement_rotation_error_deg, profile: motion_50ms, type: float, unit: deg, mock: 0.05, svid: SVID_1003, origin: vision_feedback}
+      - {id: bond_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1004, origin: load_cell_feedback}
+      - {id: bondhead_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1005, origin: RTD_sensor}
+      - {id: pick_vacuum_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1006, origin: vacuum_transducer}
+      - {id: die_presence_state, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1007, origin: vision_or_vacuum_logic}
+      - {id: vision_confidence_pct, profile: event, type: float, unit: '%', mock: 98.5, svid: SVID_1008, origin: vision_algorithm}
+      - {id: z_axis_position_um, profile: motion_50ms, type: float, unit: µm, mock: 0.05, svid: SVID_1009, origin: encoder_feedback}
+      - {id: placement_cycle_time_ms, profile: supervisory_1s, type: float, unit: ms, mock: 12.0, svid: SVID_1010, origin: controller_derived}
+      - {id: nozzle_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: stack_height_um_est, profile: event, type: float, unit: µm, mock: 100.0, svid: SVID_1012, origin: vision_or_laser_measurement}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── die_saw · Wafer Dicing / Singulation Saw
+  #    MQTT · topic fab/SINGULATION/die_saw/SINGULATION_001/telemetry · QoS 1
+  #    signal 13개: 50ms×3, 100ms×1, 250ms×2, 1s×4, 이벤트×3 → 대표 1대 초당 82건 (계산값, 이벤트 제외)
+  die_saw:
+    name: Wafer Dicing / Singulation Saw
+    protocol: MQTT
+    zones: [SINGULATION]
+    catalog_count: 20
+    usd_asset: die_saw.usda
+    representative: {equipment_id: SINGULATION_001, zone: SINGULATION}
+    signals:
+      - {id: blade_spindle_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 30000.0, svid: SVID_1001, origin: encoder_feedback}
+      - {id: spindle_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1002, origin: drive_feedback}
+      - {id: spindle_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1003, origin: edge_feature}
+      - {id: cutting_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1004, origin: load_cell_or_drive_estimate}
+      - {id: blade_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1005, origin: IR_or_embedded_sensor}
+      - {id: coolant_flow_l_min, profile: process_250ms, type: float, unit: L/min, mock: 10.0, svid: SVID_1006, origin: flow_meter}
+      - {id: coolant_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1007, origin: RTD_sensor}
+      - {id: cut_position_error_um, profile: motion_50ms, type: float, unit: µm, mock: 0.05, svid: SVID_1008, origin: encoder_feedback}
+      - {id: kerf_width_um_est, profile: event, type: float, unit: µm, mock: 100.0, svid: SVID_1009, origin: vision_or_metrology}
+      - {id: chipping_count, profile: event, type: integer, unit: count, mock: 0, svid: SVID_1010, origin: vision_result}
+      - {id: die_break_count, profile: event, type: integer, unit: count, mock: 0, svid: SVID_1011, origin: vision_or_alarm}
+      - {id: blade_life_remaining_pct, profile: supervisory_1s, type: float, unit: '%', mock: 98.5, svid: SVID_1012, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── etch_chamber · Plasma Etch Cluster Tool
+  #    Kafka · topic fab.telemetry.etch_1 · key ETCH_1_001
+  #    signal 17개: 100ms×11, 250ms×1, 1s×5 → 대표 1대 초당 119건 (계산값, 이벤트 제외)
+  etch_chamber:
+    name: Plasma Etch Cluster Tool
+    protocol: Kafka
+    zones: [ETCH_1, ETCH_2, REWORK]
+    catalog_count: 82
+    usd_asset: etch_chamber.usda
+    representative: {equipment_id: ETCH_1_001, zone: ETCH_1}
+    signals:
+      - {id: rf_forward_power_w, profile: process_100ms, type: float, unit: W, mock: 1250.0, svid: SVID_1001, origin: rf_generator_measurement}
+      - {id: rf_reflected_power_w, profile: process_100ms, type: float, unit: W, mock: 25.0, svid: SVID_1002, origin: rf_generator_measurement}
+      - {id: rf_match_ratio_pct, profile: process_100ms, type: float, unit: '%', mock: 98.0, svid: SVID_1003, origin: derived_from_rf}
+      - {id: chamber_pressure_mtorr, profile: process_100ms, type: float, unit: mTorr, mock: 25.0, svid: SVID_1004, origin: capacitance_manometer}
+      - {id: gas_flow_sccm, profile: process_100ms, type: float, unit: sccm, mock: 250.0, svid: SVID_1005, origin: MFC_feedback}
+      - {id: esc_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 60.0, svid: SVID_1006, origin: RTD_feedback}
+      - {id: backside_he_pressure_torr, profile: process_100ms, type: float, unit: Torr, mock: 10.0, svid: SVID_1007, origin: pressure_transmitter}
+      - {id: backside_he_leak_rate_sccm, profile: process_100ms, type: float, unit: sccm, mock: 1.0, svid: SVID_1008, origin: flow_or_pressure_derived}
+      - {id: electrode_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 65.0, svid: SVID_1009, origin: RTD_feedback}
+      - {id: chamber_wall_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 45.0, svid: SVID_1010, origin: RTD_feedback}
+      - {id: dc_self_bias_v, profile: process_100ms, type: float, unit: V, mock: 24.0, svid: SVID_1011, origin: RF_sensor}
+      - {id: optical_emission_intensity_au, profile: process_100ms, type: float, unit: a.u., mock: 0.95, svid: SVID_1012, origin: optical_sensor}
+      - {id: endpoint_score, profile: process_100ms, type: float, unit: score, mock: 0.95, svid: SVID_1013, origin: signal_processing}
+      - {id: turbo_pump_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1014, origin: edge_feature}
+      - {id: chamber_particle_count, profile: supervisory_1s, type: integer, unit: count, mock: 0, svid: SVID_1015, origin: particle_sensor}
+      - {id: focus_ring_life_pct, profile: supervisory_1s, type: float, unit: '%', mock: 1.0, svid: SVID_1016, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1017, origin: edge_fft_feature}
+
+  # ── final_test_handler · Package Final Test / Burn-in Handler
+  #    MQTT · topic fab/FINAL_TEST/final_test_handler/FINAL_TEST_001/telemetry · QoS 1
+  #    signal 13개: 100ms×5, 250ms×2, 1s×5, 이벤트×1 → 대표 1대 초당 63건 (계산값, 이벤트 제외)
+  final_test_handler:
+    name: Package Final Test / Burn-in Handler
+    protocol: MQTT
+    zones: [FINAL_TEST]
+    catalog_count: 24
+    usd_asset: final_test_handler.usda
+    representative: {equipment_id: FINAL_TEST_001, zone: FINAL_TEST}
+    signals:
+      - {id: dut_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1001, origin: RTD_or_diode_feedback}
+      - {id: chamber_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1002, origin: RTD_feedback}
+      - {id: contact_resistance_mohm, profile: process_100ms, type: float, unit: mΩ, mock: 1.0, svid: SVID_1003, origin: electrical_measurement}
+      - {id: measured_supply_voltage_v, profile: process_100ms, type: float, unit: V, mock: 24.0, svid: SVID_1004, origin: SMU_measurement}
+      - {id: supply_current_ma, profile: process_100ms, type: float, unit: mA, mock: 4.2, svid: SVID_1005, origin: SMU_measurement}
+      - {id: leakage_current_ua, profile: process_100ms, type: float, unit: µA, mock: 4.2, svid: SVID_1006, origin: SMU_measurement}
+      - {id: operating_frequency_mhz, profile: process_100ms, type: float, unit: MHz, mock: 2000.0, svid: SVID_1007, origin: ATE_measurement}
+      - {id: bin_result, profile: event, type: string, unit: enum, mock: PASS, svid: SVID_1008, origin: ATE_program_output}
+      - {id: handler_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1009, origin: controller_derived}
+      - {id: socket_cycle_count, profile: supervisory_1s, type: integer, unit: count, mock: 0, svid: SVID_1010, origin: controller_counter}
+      - {id: handler_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: cooling_air_flow_l_min, profile: supervisory_1s, type: float, unit: L/min, mock: 10.0, svid: SVID_1012, origin: flow_sensor}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── hybrid_bonder · Hybrid Bonding / Wafer or Die Bonder
+  #    MQTT · topic fab/HYBRID_BOND/hybrid_bonder/HYBRID_BOND_001/telemetry · QoS 1
+  #    signal 13개: 100ms×6, 1s×5, 이벤트×2 → 대표 1대 초당 65건 (계산값, 이벤트 제외)
+  hybrid_bonder:
+    name: Hybrid Bonding / Wafer or Die Bonder
+    protocol: MQTT
+    zones: [HYBRID_BOND]
+    catalog_count: 24
+    usd_asset: hybrid_bonder.usda
+    representative: {equipment_id: HYBRID_BOND_001, zone: HYBRID_BOND}
+    signals:
+      - {id: alignment_error_x_nm, profile: process_100ms, type: float, unit: nm, mock: 0.05, svid: SVID_1001, origin: vision_interferometer_feedback}
+      - {id: alignment_error_y_nm, profile: process_100ms, type: float, unit: nm, mock: 0.05, svid: SVID_1002, origin: vision_interferometer_feedback}
+      - {id: bond_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 250.0, svid: SVID_1003, origin: RTD_pyrometer_feedback}
+      - {id: bond_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1004, origin: load_cell_feedback}
+      - {id: bond_pressure_kpa, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1005, origin: pressure_transmitter}
+      - {id: chamber_vacuum_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1006, origin: vacuum_transducer}
+      - {id: wafer_warp_um, profile: supervisory_1s, type: float, unit: µm, mock: 1.0, svid: SVID_1007, origin: optical_metrology}
+      - {id: particle_count_cm2, profile: event, type: float, unit: count/cm², mock: 3.0, svid: SVID_1008, origin: inspection_result}
+      - {id: stage_vibration_rms_nm, profile: vibration_feature_1s, type: float, unit: nm, mock: 0.5, svid: SVID_1009, origin: edge_feature}
+      - {id: bond_gap_nm_est, profile: supervisory_1s, type: float, unit: nm, mock: 5.0, svid: SVID_1010, origin: virtual_metrology}
+      - {id: bond_void_area_pct_est, profile: event, type: float, unit: '%', mock: 1.0, svid: SVID_1011, origin: inspection_or_VM}
+      - {id: bond_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1012, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── ion_implanter · Ion Implanter
+  #    Kafka · topic fab.telemetry.implant · key IMPLANT_001
+  #    signal 13개: 50ms×1, 100ms×5, 250ms×2, 1s×4, 이벤트×1 → 대표 1대 초당 82건 (계산값, 이벤트 제외)
+  ion_implanter:
+    name: Ion Implanter
+    protocol: Kafka
+    zones: [IMPLANT]
+    catalog_count: 20
+    usd_asset: ion_implanter.usda
+    representative: {equipment_id: IMPLANT_001, zone: IMPLANT}
+    signals:
+      - {id: beam_current_ma, profile: process_100ms, type: float, unit: mA, mock: 4.2, svid: SVID_1001, origin: beam_current_sensor}
+      - {id: beam_energy_kev, profile: process_100ms, type: float, unit: keV, mock: 2.5, svid: SVID_1002, origin: high_voltage_feedback}
+      - {id: dose_integral_cm2, profile: process_100ms, type: float, unit: ions/cm², mock: 1000000000000000.0, svid: SVID_1003, origin: charge_integrator}
+      - {id: beam_uniformity_pct, profile: process_250ms, type: float, unit: '%', mock: 98.5, svid: SVID_1004, origin: beam_profile_sensor}
+      - {id: chamber_vacuum_pa, profile: process_100ms, type: float, unit: Pa, mock: 25.0, svid: SVID_1005, origin: vacuum_gauge}
+      - {id: wafer_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1006, origin: IR_or_contact_sensor}
+      - {id: scan_position_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1007, origin: encoder_feedback}
+      - {id: magnet_current_a, profile: process_100ms, type: float, unit: A, mock: 4.2, svid: SVID_1008, origin: power_supply_feedback}
+      - {id: cooling_water_flow_l_min, profile: supervisory_1s, type: float, unit: L/min, mock: 10.0, svid: SVID_1009, origin: flow_meter}
+      - {id: arc_event_count, profile: event, type: integer, unit: count, mock: 0, svid: SVID_1010, origin: HV_controller}
+      - {id: beamline_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: dose_uniformity_pct, profile: supervisory_1s, type: float, unit: '%', mock: 98.5, svid: SVID_1012, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── lithography_scanner · Lithography Scanner / Stepper
+  #    Kafka · topic fab.telemetry.litho_1 · key LITHO_1_001
+  #    signal 14개: 50ms×2, 100ms×4, 1s×8 → 대표 1대 초당 88건 (계산값, 이벤트 제외)
+  lithography_scanner:
+    name: Lithography Scanner / Stepper
+    protocol: Kafka
+    zones: [LITHO_1, LITHO_2]
+    catalog_count: 24
+    usd_asset: lithography_scanner.usda
+    representative: {equipment_id: LITHO_1_001, zone: LITHO_1}
+    signals:
+      - {id: wafer_stage_x_error_nm, profile: motion_50ms, type: float, unit: nm, mock: 2.0, svid: SVID_1001, origin: interferometer_feedback}
+      - {id: wafer_stage_y_error_nm, profile: motion_50ms, type: float, unit: nm, mock: 2.0, svid: SVID_1002, origin: interferometer_feedback}
+      - {id: stage_vibration_rms_nm, profile: vibration_feature_1s, type: float, unit: nm, mock: 0.5, svid: SVID_1003, origin: edge_feature}
+      - {id: focus_error_nm, profile: process_100ms, type: float, unit: nm, mock: 0.05, svid: SVID_1004, origin: focus_sensor_feedback}
+      - {id: leveling_error_nm, profile: process_100ms, type: float, unit: nm, mock: 0.05, svid: SVID_1005, origin: level_sensor_feedback}
+      - {id: overlay_error_nm, profile: supervisory_1s, type: float, unit: nm, mock: 0.05, svid: SVID_1006, origin: metrology_or_VM}
+      - {id: projection_optics_temp_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1007, origin: RTD_sensor}
+      - {id: reticle_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1008, origin: temperature_sensor}
+      - {id: laser_pulse_energy_mj, profile: process_100ms, type: float, unit: mJ, mock: 2.5, svid: SVID_1009, origin: energy_monitor}
+      - {id: air_bearing_pressure_kpa, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1010, origin: pressure_transmitter}
+      - {id: frame_acceleration_m_s2, profile: vibration_feature_1s, type: float, unit: m/s², mock: 1.0, svid: SVID_1011, origin: edge_feature}
+      - {id: chamber_pressure_pa, profile: supervisory_1s, type: float, unit: Pa, mock: 25.0, svid: SVID_1012, origin: pressure_sensor}
+      - {id: stage_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1013, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── metrology_tool · Metrology / Defect Inspection Tool
+  #    Kafka · topic fab.telemetry.metrology · key METROLOGY_001
+  #    signal 14개: 50ms×1, 100ms×1, 250ms×2, 1s×8, 이벤트×2 → 대표 1대 초당 46건 (계산값, 이벤트 제외)
+  metrology_tool:
+    name: Metrology / Defect Inspection Tool
+    protocol: Kafka
+    zones: [METROLOGY]
+    catalog_count: 42
+    usd_asset: metrology_tool.usda
+    representative: {equipment_id: METROLOGY_001, zone: METROLOGY}
+    signals:
+      - {id: measured_cd_nm, profile: supervisory_1s, type: float, unit: nm, mock: 35.0, svid: SVID_1001, origin: measurement_result}
+      - {id: film_thickness_nm, profile: supervisory_1s, type: float, unit: nm, mock: 100.0, svid: SVID_1002, origin: measurement_result}
+      - {id: overlay_nm, profile: supervisory_1s, type: float, unit: nm, mock: 3.0, svid: SVID_1003, origin: measurement_result}
+      - {id: defect_count_per_wafer, profile: event, type: integer, unit: count/wafer, mock: 0, svid: SVID_1004, origin: vision_result}
+      - {id: stage_position_error_nm, profile: motion_50ms, type: float, unit: nm, mock: 0.05, svid: SVID_1005, origin: interferometer_feedback}
+      - {id: stage_vibration_rms_nm, profile: vibration_feature_1s, type: float, unit: nm, mock: 0.5, svid: SVID_1006, origin: edge_feature}
+      - {id: laser_power_mw, profile: process_250ms, type: float, unit: mW, mock: 1250.0, svid: SVID_1007, origin: photodiode_feedback}
+      - {id: focus_error_um, profile: process_100ms, type: float, unit: µm, mock: 0.05, svid: SVID_1008, origin: autofocus_feedback}
+      - {id: chuck_vacuum_kpa_abs, profile: process_250ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1009, origin: pressure_sensor}
+      - {id: stage_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1010, origin: RTD_sensor}
+      - {id: enclosure_humidity_pct, profile: supervisory_1s, type: float, unit: '%RH', mock: 45.0, svid: SVID_1011, origin: humidity_sensor}
+      - {id: measurement_repeatability_nm, profile: supervisory_1s, type: float, unit: nm, mock: 1.0, svid: SVID_1012, origin: statistical_derived}
+      - {id: calibration_status, profile: event, type: string, unit: enum, mock: PASS, svid: SVID_1013, origin: tool_controller}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── mr_muf_molder · Advanced MR-MUF Reflow / Molding Tool
+  #    MQTT · topic fab/MR_MUF/mr_muf_molder/MR_MUF_001/telemetry · QoS 1
+  #    signal 13개: 100ms×6, 250ms×1, 1s×4, 이벤트×2 → 대표 1대 초당 68건 (계산값, 이벤트 제외)
+  mr_muf_molder:
+    name: Advanced MR-MUF Reflow / Molding Tool
+    protocol: MQTT
+    zones: [MR_MUF]
+    catalog_count: 20
+    usd_asset: mr_muf_molder.usda
+    representative: {equipment_id: MR_MUF_001, zone: MR_MUF}
+    signals:
+      - {id: mold_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 175.0, svid: SVID_1001, origin: thermocouple_feedback}
+      - {id: reflow_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 245.0, svid: SVID_1002, origin: thermocouple_feedback}
+      - {id: mold_pressure_kpa, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1003, origin: pressure_transmitter}
+      - {id: clamp_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1004, origin: load_cell_feedback}
+      - {id: vacuum_pressure_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1005, origin: vacuum_transducer}
+      - {id: resin_feed_rate_g_s, profile: process_100ms, type: float, unit: g/s, mock: 10.0, svid: SVID_1006, origin: mass_flow_or_pump_feedback}
+      - {id: resin_viscosity_pa_s_est, profile: supervisory_1s, type: float, unit: Pa·s, mock: 1.0, svid: SVID_1007, origin: model_derived}
+      - {id: cavity_temperature_uniformity_c, profile: process_250ms, type: float, unit: K, mock: 22.0, svid: SVID_1008, origin: multi_TC_derived}
+      - {id: mold_platen_parallelism_um, profile: supervisory_1s, type: float, unit: µm, mock: 1.0, svid: SVID_1009, origin: displacement_sensor}
+      - {id: package_warpage_um_est, profile: event, type: float, unit: µm, mock: 1.0, svid: SVID_1010, origin: virtual_metrology}
+      - {id: void_fraction_pct_est, profile: event, type: float, unit: '%', mock: 1.0, svid: SVID_1011, origin: inspection_or_VM}
+      - {id: cure_state_pct_est, profile: supervisory_1s, type: float, unit: '%', mock: 1.0, svid: SVID_1012, origin: model_derived}
+      - {id: mold_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1013, origin: controller_derived}
+
+  # ── oht_vehicle · Overhead Hoist Transport Vehicle
+  #    Kafka · topic fab.telemetry.amhs · key AMHS_001
+  #    signal 16개: 50ms×10, 1s×5, 이벤트×1 → 대표 1대 초당 205건 (계산값, 이벤트 제외)
+  oht_vehicle:
+    name: Overhead Hoist Transport Vehicle
+    protocol: Kafka
+    zones: [AMHS]
+    catalog_count: 12
+    usd_asset: oht_vehicle.usda
+    representative: {equipment_id: AMHS_001, zone: AMHS}
+    signals:
+      - {id: vehicle_position_x_m, profile: motion_50ms, type: float, unit: m, mock: 0.05, svid: SVID_1001, origin: localization_feedback}
+      - {id: vehicle_position_y_m, profile: motion_50ms, type: float, unit: m, mock: 0.05, svid: SVID_1002, origin: localization_feedback}
+      - {id: vehicle_position_z_m, profile: motion_50ms, type: float, unit: m, mock: 0.05, svid: SVID_1003, origin: encoder_feedback}
+      - {id: vehicle_speed_m_s, profile: motion_50ms, type: float, unit: m/s, mock: 0.8, svid: SVID_1004, origin: encoder_feedback}
+      - {id: vehicle_acceleration_m_s2, profile: motion_50ms, type: float, unit: m/s², mock: 0.4, svid: SVID_1005, origin: derived_from_encoder}
+      - {id: drive_motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1006, origin: drive_feedback}
+      - {id: drive_motor_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1007, origin: drive_estimate}
+      - {id: payload_mass_kg, profile: supervisory_1s, type: float, unit: kg, mock: 8.0, svid: SVID_1008, origin: load_cell_or_estimate}
+      - {id: payload_sway_deg, profile: motion_50ms, type: float, unit: deg, mock: 0.5, svid: SVID_1009, origin: IMU_or_angle_sensor}
+      - {id: vehicle_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1010, origin: edge_feature}
+      - {id: obstacle_distance_m, profile: motion_50ms, type: float, unit: m, mock: 1.0, svid: SVID_1011, origin: lidar_or_proximity}
+      - {id: position_tracking_error_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1012, origin: localization_error}
+      - {id: battery_soc_pct, profile: supervisory_1s, type: float, unit: '%', mock: 98.5, svid: SVID_1013, origin: BMS}
+      - {id: wheel_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1014, origin: temperature_sensor}
+      - {id: safety_stop_state, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1015, origin: safety_controller}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1016, origin: edge_fft_feature}
+
+  # ── robot_cell_proxy · Material Handling Robot Cell / Robot Proxy
+  #    Kafka · topic fab.telemetry.amhs · key AMHS_033
+  #    signal 13개: 50ms×6, 100ms×1, 1s×5, 이벤트×1 → 대표 1대 초당 135건 (계산값, 이벤트 제외)
+  robot_cell_proxy:
+    name: Material Handling Robot Cell / Robot Proxy
+    protocol: Kafka
+    zones: [AMHS]
+    catalog_count: 10
+    usd_asset: robot_cell_proxy.usda
+    representative: {equipment_id: AMHS_033, zone: AMHS}
+    signals:
+      - {id: joint_position_rad, profile: motion_50ms, type: float, unit: rad, mock: 0.05, svid: SVID_1001, origin: joint_encoder_feedback}
+      - {id: joint_velocity_rad_s, profile: motion_50ms, type: float, unit: rad/s, mock: 1.0, svid: SVID_1002, origin: joint_encoder_derivative}
+      - {id: joint_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1003, origin: drive_estimate}
+      - {id: joint_motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1004, origin: drive_feedback}
+      - {id: end_effector_force_n, profile: motion_50ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1005, origin: force_torque_sensor}
+      - {id: payload_mass_kg, profile: supervisory_1s, type: float, unit: kg, mock: 8.0, svid: SVID_1006, origin: payload_estimator}
+      - {id: tcp_position_error_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1007, origin: encoder_kinematic_estimate}
+      - {id: repeatability_error_mm, profile: supervisory_1s, type: float, unit: mm, mock: 0.05, svid: SVID_1008, origin: statistical_derived}
+      - {id: gripper_vacuum_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1009, origin: vacuum_transducer}
+      - {id: robot_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1010, origin: controller_derived}
+      - {id: base_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: safety_mode, profile: event, type: string, unit: enum, mock: READY, svid: SVID_1012, origin: robot_safety_controller}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── thermal_furnace · Oxidation / Diffusion / Anneal Furnace
+  #    Kafka · topic fab.telemetry.thermal · key THERMAL_001
+  #    signal 11개: 50ms×1, 100ms×4, 250ms×3, 1s×2, 이벤트×1 → 대표 1대 초당 74건 (계산값, 이벤트 제외)
+  thermal_furnace:
+    name: Oxidation / Diffusion / Anneal Furnace
+    protocol: Kafka
+    zones: [THERMAL]
+    catalog_count: 24
+    usd_asset: thermal_furnace.usda
+    representative: {equipment_id: THERMAL_001, zone: THERMAL}
+    signals:
+      - {id: zone_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 780.0, svid: SVID_1001, origin: thermocouple_feedback}
+      - {id: wafer_temperature_est_c, profile: process_250ms, type: float, unit: Cel, mock: 720.0, svid: SVID_1002, origin: reduced_order_model}
+      - {id: zone_uniformity_delta_c, profile: process_250ms, type: float, unit: K, mock: 98.5, svid: SVID_1003, origin: controller_derived}
+      - {id: heater_power_kw, profile: process_100ms, type: float, unit: kW, mock: 15.0, svid: SVID_1004, origin: power_meter}
+      - {id: process_gas_flow_sccm, profile: process_100ms, type: float, unit: sccm, mock: 500.0, svid: SVID_1005, origin: MFC_feedback}
+      - {id: chamber_pressure_pa, profile: process_100ms, type: float, unit: Pa, mock: 25.0, svid: SVID_1006, origin: pressure_gauge}
+      - {id: oxygen_concentration_ppm, profile: process_250ms, type: float, unit: ppm, mock: 1.0, svid: SVID_1007, origin: gas_analyzer}
+      - {id: exhaust_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1008, origin: RTD_sensor}
+      - {id: boat_position_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1009, origin: encoder_feedback}
+      - {id: door_interlock_state, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1010, origin: safety_PLC}
+      - {id: recipe_step_elapsed_s, profile: supervisory_1s, type: float, unit: s, mock: 1.0, svid: SVID_1011, origin: controller_derived}
+
+  # ── tsv_via_tool · TSV Via Formation / Copper Fill Tool
+  #    MQTT · topic fab/TSV/tsv_via_tool/TSV_001/telemetry · QoS 1
+  #    signal 13개: 100ms×5, 250ms×2, 1s×6 → 대표 1대 초당 64건 (계산값, 이벤트 제외)
+  tsv_via_tool:
+    name: TSV Via Formation / Copper Fill Tool
+    protocol: MQTT
+    zones: [TSV]
+    catalog_count: 24
+    usd_asset: tsv_via_tool.usda
+    representative: {equipment_id: TSV_001, zone: TSV}
+    signals:
+      - {id: bath_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 25.0, svid: SVID_1001, origin: RTD_feedback}
+      - {id: plating_current_a, profile: process_100ms, type: float, unit: A, mock: 4.2, svid: SVID_1002, origin: power_supply_feedback}
+      - {id: plating_voltage_v, profile: process_100ms, type: float, unit: V, mock: 24.0, svid: SVID_1003, origin: power_supply_feedback}
+      - {id: current_density_a_dm2, profile: process_100ms, type: float, unit: A/dm², mock: 4.2, svid: SVID_1004, origin: derived_from_current_and_area}
+      - {id: electrolyte_flow_l_min, profile: process_100ms, type: float, unit: L/min, mock: 10.0, svid: SVID_1005, origin: flow_meter}
+      - {id: bath_pressure_kpa, profile: process_250ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1006, origin: pressure_transmitter}
+      - {id: bath_ph, profile: process_250ms, type: float, unit: pH, mock: 7.0, svid: SVID_1007, origin: inline_analyzer}
+      - {id: copper_concentration_g_l, profile: supervisory_1s, type: float, unit: g/L, mock: 1.0, svid: SVID_1008, origin: chemical_analyzer}
+      - {id: additive_concentration_mg_l, profile: supervisory_1s, type: float, unit: mg/L, mock: 1.0, svid: SVID_1009, origin: chemical_analyzer}
+      - {id: filter_dp_kpa, profile: supervisory_1s, type: float, unit: kPa, mock: 25.0, svid: SVID_1010, origin: DP_transmitter}
+      - {id: plated_thickness_um_est, profile: supervisory_1s, type: float, unit: µm, mock: 100.0, svid: SVID_1011, origin: virtual_metrology}
+      - {id: bath_particle_count_ml, profile: supervisory_1s, type: float, unit: count/mL, mock: 3.0, svid: SVID_1012, origin: particle_counter}
+      - {id: rectifier_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1013, origin: RTD_sensor}
+
+  # ── utility_air_handler · MAU / AHU / FFU Cleanroom Air Handler
+  #    REST · POST /api/v1/telemetry/FACILITY_031
+  #    signal 14개: 1s×2, 5s×11, 이벤트×1 → 대표 1대 초당 4.2건 (계산값, 이벤트 제외)
+  utility_air_handler:
+    name: MAU / AHU / FFU Cleanroom Air Handler
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 4
+    usd_asset: utility_air_handler.usda
+    representative: {equipment_id: FACILITY_031, zone: FACILITY}
+    signals:
+      - {id: supply_air_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1001, origin: RTD_sensor}
+      - {id: return_air_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1002, origin: RTD_sensor}
+      - {id: supply_air_humidity_pct, profile: facility_5s, type: float, unit: '%RH', mock: 45.0, svid: SVID_1003, origin: humidity_sensor}
+      - {id: return_air_humidity_pct, profile: facility_5s, type: float, unit: '%RH', mock: 45.0, svid: SVID_1004, origin: humidity_sensor}
+      - {id: supply_airflow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1005, origin: flow_station}
+      - {id: fan_speed_rpm, profile: facility_5s, type: float, unit: rpm, mock: 1200.0, svid: SVID_1006, origin: drive_feedback}
+      - {id: fan_motor_current_a, profile: facility_5s, type: float, unit: A, mock: 4.2, svid: SVID_1007, origin: drive_feedback}
+      - {id: fan_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1008, origin: edge_feature}
+      - {id: filter_differential_pressure_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1009, origin: DP_transmitter}
+      - {id: room_differential_pressure_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1010, origin: DP_transmitter}
+      - {id: airborne_particle_count_m3, profile: facility_5s, type: float, unit: count/m³, mock: 3.0, svid: SVID_1011, origin: particle_counter}
+      - {id: ffu_status, profile: event, type: string, unit: enum, mock: PASS, svid: SVID_1012, origin: FFU_controller}
+      - {id: co2_ppm, profile: facility_5s, type: float, unit: ppm, mock: 1.0, svid: SVID_1013, origin: NDIR_sensor}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── utility_chiller · Process Chiller / PCW Unit
+  #    REST · POST /api/v1/telemetry/FACILITY_001
+  #    signal 13개: 1s×2, 5s×10, 이벤트×1 → 대표 1대 초당 4건 (계산값, 이벤트 제외)
+  utility_chiller:
+    name: Process Chiller / PCW Unit
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 8
+    usd_asset: utility_chiller.usda
+    representative: {equipment_id: FACILITY_001, zone: FACILITY}
+    signals:
+      - {id: supply_water_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1001, origin: RTD_sensor}
+      - {id: return_water_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1002, origin: RTD_sensor}
+      - {id: supply_return_delta_t_k, profile: facility_5s, type: float, unit: K, mock: 1.0, svid: SVID_1003, origin: derived_from_RTD}
+      - {id: supply_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1004, origin: pressure_transmitter}
+      - {id: return_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1005, origin: pressure_transmitter}
+      - {id: water_flow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1006, origin: flow_meter}
+      - {id: compressor_power_kw, profile: facility_5s, type: float, unit: kW, mock: 2.5, svid: SVID_1007, origin: power_meter}
+      - {id: compressor_current_a, profile: facility_5s, type: float, unit: A, mock: 4.2, svid: SVID_1008, origin: current_transformer}
+      - {id: compressor_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1009, origin: edge_feature}
+      - {id: refrigerant_suction_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1010, origin: pressure_transmitter}
+      - {id: refrigerant_discharge_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1011, origin: pressure_transmitter}
+      - {id: chiller_alarm_code, profile: event, type: string, unit: string, mock: OK, svid: SVID_1012, origin: chiller_controller}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── utility_gas_cabinet · Specialty Gas Cabinet / Gas Distribution
+  #    REST · POST /api/v1/telemetry/FACILITY_009
+  #    signal 11개: 250ms×4, 5s×3, 이벤트×4 → 대표 1대 초당 16.6건 (계산값, 이벤트 제외)
+  utility_gas_cabinet:
+    name: Specialty Gas Cabinet / Gas Distribution
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 8
+    usd_asset: utility_gas_cabinet.usda
+    representative: {equipment_id: FACILITY_009, zone: FACILITY}
+    signals:
+      - {id: cylinder_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1001, origin: pressure_transmitter}
+      - {id: line_pressure_kpa, profile: process_250ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1002, origin: pressure_transmitter}
+      - {id: gas_flow_sccm, profile: process_250ms, type: float, unit: sccm, mock: 250.0, svid: SVID_1003, origin: MFC_feedback}
+      - {id: cabinet_exhaust_flow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1004, origin: flow_sensor}
+      - {id: gas_detector_ppm, profile: process_250ms, type: float, unit: ppm, mock: 1.0, svid: SVID_1005, origin: gas_detector}
+      - {id: leak_detected, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1006, origin: gas_detector_logic}
+      - {id: valve_state, profile: event, type: string, unit: enum, mock: READY, svid: SVID_1007, origin: valve_limit_feedback}
+      - {id: cabinet_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1008, origin: RTD_sensor}
+      - {id: regulator_outlet_pressure_kpa, profile: process_250ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1009, origin: pressure_transmitter}
+      - {id: changeover_state, profile: event, type: string, unit: enum, mock: READY, svid: SVID_1010, origin: cabinet_controller}
+      - {id: purge_cycle_complete, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1011, origin: controller_logic}
+
+  # ── utility_pump · Vacuum / Process Pump Skid
+  #    REST · POST /api/v1/telemetry/FACILITY_017
+  #    signal 13개: 50ms×2, 1s×3, 5s×6, 이벤트×2 → 대표 1대 초당 44.2건 (계산값, 이벤트 제외)
+  utility_pump:
+    name: Vacuum / Process Pump Skid
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 8
+    usd_asset: utility_pump.usda
+    representative: {equipment_id: FACILITY_017, zone: FACILITY}
+    signals:
+      - {id: inlet_pressure_kpa_abs, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1001, origin: pressure_transmitter}
+      - {id: discharge_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1002, origin: pressure_transmitter}
+      - {id: flow_rate_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1003, origin: flow_meter}
+      - {id: motor_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 1200.0, svid: SVID_1004, origin: drive_feedback}
+      - {id: motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1005, origin: drive_feedback}
+      - {id: motor_power_kw, profile: facility_5s, type: float, unit: kW, mock: 2.5, svid: SVID_1006, origin: power_meter}
+      - {id: bearing_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1007, origin: RTD_sensor}
+      - {id: bearing_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1008, origin: edge_feature}
+      - {id: seal_leak_state, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1009, origin: leak_sensor}
+      - {id: vacuum_header_pressure_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1010, origin: vacuum_gauge}
+      - {id: pump_run_hours_h, profile: supervisory_1s, type: float, unit: h, mock: 1.0, svid: SVID_1011, origin: controller_counter}
+      - {id: pump_state, profile: event, type: string, unit: enum, mock: READY, svid: SVID_1012, origin: controller}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── utility_scrubber · Exhaust Scrubber / Abatement Unit
+  #    REST · POST /api/v1/telemetry/FACILITY_025
+  #    signal 15개: 1s×2, 5s×13 → 대표 1대 초당 4.6건 (계산값, 이벤트 제외)
+  utility_scrubber:
+    name: Exhaust Scrubber / Abatement Unit
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 6
+    usd_asset: utility_scrubber.usda
+    representative: {equipment_id: FACILITY_025, zone: FACILITY}
+    signals:
+      - {id: inlet_exhaust_flow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1001, origin: flow_sensor}
+      - {id: outlet_exhaust_flow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1002, origin: flow_sensor}
+      - {id: inlet_pressure_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1003, origin: pressure_transmitter}
+      - {id: outlet_pressure_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1004, origin: pressure_transmitter}
+      - {id: scrubber_dp_pa, profile: facility_5s, type: float, unit: Pa, mock: 25.0, svid: SVID_1005, origin: DP_transmitter}
+      - {id: exhaust_inlet_temp_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1006, origin: RTD_sensor}
+      - {id: scrubber_liquid_flow_l_min, profile: facility_5s, type: float, unit: L/min, mock: 10.0, svid: SVID_1007, origin: flow_meter}
+      - {id: scrubber_liquid_ph, profile: facility_5s, type: float, unit: pH, mock: 7.0, svid: SVID_1008, origin: pH_probe}
+      - {id: scrubber_liquid_conductivity_us_cm, profile: facility_5s, type: float, unit: µS/cm, mock: 0.055, svid: SVID_1009, origin: conductivity_sensor}
+      - {id: oxidizer_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1010, origin: thermocouple}
+      - {id: outlet_residual_gas_ppm, profile: facility_5s, type: float, unit: ppm, mock: 1.0, svid: SVID_1011, origin: gas_analyzer}
+      - {id: fan_motor_current_a, profile: facility_5s, type: float, unit: A, mock: 4.2, svid: SVID_1012, origin: CT_or_drive}
+      - {id: fan_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1013, origin: edge_feature}
+      - {id: reagent_tank_level_pct, profile: facility_5s, type: float, unit: '%', mock: 1.0, svid: SVID_1014, origin: level_sensor}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1015, origin: edge_fft_feature}
+
+  # ── utility_upw_skid · UPW / DI Water / Wastewater Treatment Skid
+  #    REST · POST /api/v1/telemetry/FACILITY_035
+  #    signal 14개: 1s×2, 5s×11, 이벤트×1 → 대표 1대 초당 4.2건 (계산값, 이벤트 제외)
+  utility_upw_skid:
+    name: UPW / DI Water / Wastewater Treatment Skid
+    protocol: REST
+    zones: [FACILITY]
+    catalog_count: 4
+    usd_asset: utility_upw_skid.usda
+    representative: {equipment_id: FACILITY_035, zone: FACILITY}
+    signals:
+      - {id: upw_resistivity_mohm_cm, profile: facility_5s, type: float, unit: MΩ·cm, mock: 18.0, svid: SVID_1001, origin: resistivity_probe}
+      - {id: upw_conductivity_us_cm, profile: facility_5s, type: float, unit: µS/cm, mock: 0.055, svid: SVID_1002, origin: conductivity_probe}
+      - {id: toc_ppb, profile: facility_5s, type: float, unit: ppb, mock: 2.0, svid: SVID_1003, origin: TOC_analyzer}
+      - {id: dissolved_oxygen_ppb, profile: facility_5s, type: float, unit: ppb, mock: 1.0, svid: SVID_1004, origin: DO_analyzer}
+      - {id: particle_count_ml, profile: facility_5s, type: float, unit: count/mL, mock: 3.0, svid: SVID_1005, origin: liquid_particle_counter}
+      - {id: distribution_flow_m3_h, profile: facility_5s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1006, origin: flow_meter}
+      - {id: supply_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1007, origin: pressure_transmitter}
+      - {id: return_pressure_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1008, origin: pressure_transmitter}
+      - {id: water_temperature_c, profile: facility_5s, type: float, unit: Cel, mock: 22.0, svid: SVID_1009, origin: RTD_sensor}
+      - {id: ro_membrane_dp_kpa, profile: facility_5s, type: float, unit: kPa, mock: 25.0, svid: SVID_1010, origin: DP_transmitter}
+      - {id: pump_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: tank_level_pct, profile: facility_5s, type: float, unit: '%', mock: 1.0, svid: SVID_1012, origin: level_sensor}
+      - {id: leak_detected, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1013, origin: leak_sensor}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── wafer_grinder · Wafer Backgrind / Thinning Tool
+  #    MQTT · topic fab/THINNING/wafer_grinder/THINNING_001/telemetry · QoS 1
+  #    signal 13개: 50ms×3, 100ms×3, 250ms×1, 1s×5, 이벤트×1 → 대표 1대 초당 99건 (계산값, 이벤트 제외)
+  wafer_grinder:
+    name: Wafer Backgrind / Thinning Tool
+    protocol: MQTT
+    zones: [THINNING]
+    catalog_count: 18
+    usd_asset: wafer_grinder.usda
+    representative: {equipment_id: THINNING_001, zone: THINNING}
+    signals:
+      - {id: spindle_speed_rpm, profile: motion_50ms, type: float, unit: rpm, mock: 12000.0, svid: SVID_1001, origin: encoder_feedback}
+      - {id: grinding_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1002, origin: load_cell_feedback}
+      - {id: spindle_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1003, origin: drive_estimate}
+      - {id: spindle_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1004, origin: edge_feature}
+      - {id: spindle_bearing_temp_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1005, origin: RTD_sensor}
+      - {id: coolant_flow_l_min, profile: process_250ms, type: float, unit: L/min, mock: 10.0, svid: SVID_1006, origin: flow_meter}
+      - {id: coolant_temperature_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1007, origin: RTD_sensor}
+      - {id: chuck_vacuum_kpa_abs, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1008, origin: pressure_sensor}
+      - {id: wafer_thickness_um_est, profile: process_100ms, type: float, unit: µm, mock: 100.0, svid: SVID_1009, origin: in_situ_thickness_sensor}
+      - {id: total_thickness_variation_um, profile: event, type: float, unit: µm, mock: 100.0, svid: SVID_1010, origin: metrology_result}
+      - {id: feed_axis_position_um, profile: motion_50ms, type: float, unit: µm, mock: 0.05, svid: SVID_1011, origin: encoder_feedback}
+      - {id: grinding_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1012, origin: controller_derived}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1013, origin: edge_fft_feature}
+
+  # ── wafer_loadport_stocker · FOUP Load Port / Stocker / Wafer Buffer
+  #    Kafka · topic fab.telemetry.wafer_receive · key WAFER_RECEIVE_001
+  #    signal 14개: 50ms×5, 1s×5, 이벤트×4 → 대표 1대 초당 105건 (계산값, 이벤트 제외)
+  wafer_loadport_stocker:
+    name: FOUP Load Port / Stocker / Wafer Buffer
+    protocol: Kafka
+    zones: [WAFER_RECEIVE, AMHS]
+    catalog_count: 18
+    usd_asset: wafer_loadport_stocker.usda
+    representative: {equipment_id: WAFER_RECEIVE_001, zone: WAFER_RECEIVE}
+    signals:
+      - {id: lift_position_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1001, origin: encoder_feedback}
+      - {id: fork_position_mm, profile: motion_50ms, type: float, unit: mm, mock: 0.05, svid: SVID_1002, origin: encoder_feedback}
+      - {id: lift_velocity_mm_s, profile: motion_50ms, type: float, unit: mm/s, mock: 1.0, svid: SVID_1003, origin: derived_from_encoder}
+      - {id: servo_motor_current_a, profile: motion_50ms, type: float, unit: A, mock: 4.2, svid: SVID_1004, origin: drive_feedback}
+      - {id: motor_torque_nm, profile: motion_50ms, type: float, unit: N·m, mock: 2.0, svid: SVID_1005, origin: drive_estimate}
+      - {id: foup_present, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1006, origin: proximity_sensor}
+      - {id: foup_id_read, profile: event, type: string, unit: string, mock: OK, svid: SVID_1007, origin: reader_output}
+      - {id: port_clamp_state, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1008, origin: limit_switch}
+      - {id: load_transfer_cycle_s, profile: supervisory_1s, type: float, unit: s, mock: 1.0, svid: SVID_1009, origin: controller_derived}
+      - {id: payload_mass_kg, profile: supervisory_1s, type: float, unit: kg, mock: 8.0, svid: SVID_1010, origin: load_cell}
+      - {id: mechanism_vibration_rms_mm_s, profile: vibration_feature_1s, type: float, unit: mm/s, mock: 0.8, svid: SVID_1011, origin: edge_feature}
+      - {id: bearing_temp_c, profile: supervisory_1s, type: float, unit: Cel, mock: 22.0, svid: SVID_1012, origin: temperature_sensor}
+      - {id: safety_interlock_state, profile: event, type: boolean, unit: bool, mock: true, svid: SVID_1013, origin: safety_plc}
+      - {id: dominant_vibration_frequency_hz, profile: vibration_feature_1s, type: float, unit: Hz, mock: 100.0, svid: SVID_1014, origin: edge_fft_feature}
+
+  # ── wafer_sorter · EDS / Wafer Sort / Probe Station
+  #    MQTT · topic fab/EDS/wafer_sorter/EDS_001/telemetry · QoS 1
+  #    signal 12개: 100ms×5, 250ms×2, 1s×2, 이벤트×3 → 대표 1대 초당 60건 (계산값, 이벤트 제외)
+  wafer_sorter:
+    name: EDS / Wafer Sort / Probe Station
+    protocol: MQTT
+    zones: [EDS]
+    catalog_count: 24
+    usd_asset: wafer_sorter.usda
+    representative: {equipment_id: EDS_001, zone: EDS}
+    signals:
+      - {id: chuck_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1001, origin: RTD_feedback}
+      - {id: probe_contact_resistance_mohm, profile: process_100ms, type: float, unit: mΩ, mock: 1.0, svid: SVID_1002, origin: electrical_measurement}
+      - {id: probe_force_n, profile: process_100ms, type: float, unit: 'N', mock: 100.0, svid: SVID_1003, origin: load_cell_feedback}
+      - {id: test_voltage_v, profile: process_100ms, type: float, unit: V, mock: 24.0, svid: SVID_1004, origin: SMU_measurement}
+      - {id: test_current_ma, profile: process_100ms, type: float, unit: mA, mock: 4.2, svid: SVID_1005, origin: SMU_measurement}
+      - {id: leakage_current_ua, profile: process_100ms, type: float, unit: µA, mock: 4.2, svid: SVID_1006, origin: SMU_measurement}
+      - {id: die_test_result, profile: event, type: string, unit: enum, mock: PASS, svid: SVID_1007, origin: test_program_output}
+      - {id: wafer_yield_pct, profile: event, type: float, unit: '%', mock: 98.5, svid: SVID_1008, origin: wafer_map_aggregation}
+      - {id: test_temperature_c, profile: process_250ms, type: float, unit: Cel, mock: 22.0, svid: SVID_1009, origin: RTD_feedback}
+      - {id: handler_cycle_time_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1010, origin: controller_derived}
+      - {id: wafer_map_checksum, profile: event, type: string, unit: string, mock: OK, svid: SVID_1011, origin: software_integrity}
+      - {id: socket_contact_count, profile: supervisory_1s, type: integer, unit: count, mock: 0, svid: SVID_1012, origin: controller_counter}
+
+  # ── wet_clean_bench · Wet Bench / Wafer Cleaning / Post-clean
+  #    Kafka · topic fab.telemetry.pre_clean · key PRE_CLEAN_001
+  #    signal 13개: 100ms×3, 250ms×4, 1s×5, 이벤트×1 → 대표 1대 초당 51건 (계산값, 이벤트 제외)
+  wet_clean_bench:
+    name: Wet Bench / Wafer Cleaning / Post-clean
+    protocol: Kafka
+    zones: [PRE_CLEAN, WET_POST, REWORK]
+    catalog_count: 70
+    usd_asset: wet_clean_bench.usda
+    representative: {equipment_id: PRE_CLEAN_001, zone: PRE_CLEAN}
+    signals:
+      - {id: bath_temperature_c, profile: process_100ms, type: float, unit: Cel, mock: 25.0, svid: SVID_1001, origin: RTD_sensor}
+      - {id: chemical_concentration_pct, profile: process_250ms, type: float, unit: '%', mock: 1.0, svid: SVID_1002, origin: inline_analyzer}
+      - {id: chemical_flow_l_min, profile: process_100ms, type: float, unit: L/min, mock: 10.0, svid: SVID_1003, origin: flow_meter}
+      - {id: diw_flow_l_min, profile: process_250ms, type: float, unit: L/min, mock: 10.0, svid: SVID_1004, origin: flow_meter}
+      - {id: bath_level_mm, profile: supervisory_1s, type: float, unit: mm, mock: 1.0, svid: SVID_1005, origin: level_sensor}
+      - {id: bath_filter_dp_kpa, profile: supervisory_1s, type: float, unit: kPa, mock: 25.0, svid: SVID_1006, origin: differential_pressure_sensor}
+      - {id: bath_resistivity_mohm_cm, profile: process_250ms, type: float, unit: MΩ·cm, mock: 18.0, svid: SVID_1007, origin: inline_quality_sensor}
+      - {id: particle_count_ml, profile: supervisory_1s, type: float, unit: count/mL, mock: 3.0, svid: SVID_1008, origin: particle_counter}
+      - {id: bath_ph, profile: process_250ms, type: float, unit: pH, mock: 7.0, svid: SVID_1009, origin: electrochemical_sensor}
+      - {id: exhaust_flow_m3_h, profile: supervisory_1s, type: float, unit: m³/h, mock: 10.0, svid: SVID_1010, origin: flow_sensor}
+      - {id: leak_pan_state, profile: event, type: boolean, unit: bool, mock: false, svid: SVID_1011, origin: leak_sensor}
+      - {id: tank_pressure_kpa, profile: process_100ms, type: float, unit: kPa, mock: 25.0, svid: SVID_1012, origin: pressure_transmitter}
+      - {id: cycle_duration_s, profile: supervisory_1s, type: float, unit: s, mock: 12.0, svid: SVID_1013, origin: controller_derived}

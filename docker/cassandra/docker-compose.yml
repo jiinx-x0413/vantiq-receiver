@@ -1,0 +1,43 @@
+name: relay-cassandra
+
+services:
+  cassandra:
+    # Apache Cassandra 공식 이미지. 패치 버전까지 고정 (latest 사용 금지).
+    image: cassandra:5.0.4
+    container_name: relay-cassandra
+    restart: unless-stopped
+    ports:
+      # Native Transport (CQL). Host에서 localhost:9042 로 접속.
+      - "9042:9042"
+    volumes:
+      # 데이터 영속성. named volume 사용 (bind mount 아님).
+      - relay-cassandra-data:/var/lib/cassandra
+    environment:
+      # 단일 노드 개발 환경
+      CASSANDRA_CLUSTER_NAME: relay-dev
+      CASSANDRA_DC: datacenter1
+      CASSANDRA_RACK: rack1
+      CASSANDRA_ENDPOINT_SNITCH: SimpleSnitch
+      # 단일 노드이므로 seed는 자기 자신
+      CASSANDRA_SEEDS: cassandra
+      # JVM 힙 상한 (개발용). 필요 시 조정.
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 256M
+    healthcheck:
+      # cqlsh로 system keyspace 조회가 되면 Ready로 판단
+      test: ["CMD-SHELL", "cqlsh -e \"DESCRIBE KEYSPACES\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    networks:
+      - relay-cassandra-net
+
+volumes:
+  relay-cassandra-data:
+    name: relay-cassandra-data
+
+networks:
+  relay-cassandra-net:
+    name: relay-cassandra-net
+    driver: bridge

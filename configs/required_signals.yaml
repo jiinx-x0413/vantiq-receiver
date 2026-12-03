@@ -1,0 +1,242 @@
+# Required signals for delivery-rate measurement.
+# Generated from data/event-policies collection profiles.
+# Edit by hand to narrow the set; unknown entries are ignored.
+schema_version: '1.0'
+signals:
+  - equipment_type: cmp_polisher
+    signal_id: motor_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: cmp_polisher
+    signal_id: slurry_flow_ml_min
+    expected_interval_s: 0.1
+  - equipment_type: cmp_polisher
+    signal_id: slurry_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: coat_develop_track
+    signal_id: hotplate_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: coat_develop_track
+    signal_id: wafer_centering_error_mm
+    expected_interval_s: 0.1
+  - equipment_type: coat_develop_track
+    signal_id: wafer_surface_temp_est_c
+    expected_interval_s: 0.25
+  - equipment_type: conveyor_module
+    signal_id: bearing_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: conveyor_module
+    signal_id: belt_tracking_offset_mm
+    expected_interval_s: 1.0
+  - equipment_type: conveyor_module
+    signal_id: motor_current_a
+    expected_interval_s: 0.05
+  - equipment_type: deposition_cluster
+    signal_id: chamber_pressure_pa
+    expected_interval_s: 0.1
+  - equipment_type: deposition_cluster
+    signal_id: chamber_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: deposition_cluster
+    signal_id: foreline_pressure_pa
+    expected_interval_s: 0.25
+  - equipment_type: die_bonder
+    signal_id: bondhead_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: die_bonder
+    signal_id: placement_error_x_um
+    expected_interval_s: 0.05
+  - equipment_type: die_bonder
+    signal_id: placement_error_y_um
+    expected_interval_s: 0.05
+  - equipment_type: die_saw
+    signal_id: blade_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: die_saw
+    signal_id: cutting_force_n
+    expected_interval_s: 0.1
+  - equipment_type: die_saw
+    signal_id: spindle_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: etch_chamber
+    signal_id: esc_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: etch_chamber
+    signal_id: rf_match_ratio_pct
+    expected_interval_s: 0.1
+  - equipment_type: etch_chamber
+    signal_id: rf_reflected_power_w
+    expected_interval_s: 0.1
+  - equipment_type: final_test_handler
+    signal_id: contact_resistance_mohm
+    expected_interval_s: 0.1
+  - equipment_type: final_test_handler
+    signal_id: dut_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: final_test_handler
+    signal_id: leakage_current_ua
+    expected_interval_s: 0.1
+  - equipment_type: hybrid_bonder
+    signal_id: alignment_error_x_nm
+    expected_interval_s: 0.1
+  - equipment_type: hybrid_bonder
+    signal_id: alignment_error_y_nm
+    expected_interval_s: 0.1
+  - equipment_type: ion_implanter
+    signal_id: beam_current_ma
+    expected_interval_s: 0.1
+  - equipment_type: ion_implanter
+    signal_id: chamber_vacuum_pa
+    expected_interval_s: 0.1
+  - equipment_type: ion_implanter
+    signal_id: wafer_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: lithography_scanner
+    signal_id: focus_error_nm
+    expected_interval_s: 0.1
+  - equipment_type: lithography_scanner
+    signal_id: leveling_error_nm
+    expected_interval_s: 0.1
+  - equipment_type: lithography_scanner
+    signal_id: overlay_error_nm
+    expected_interval_s: 1.0
+  - equipment_type: metrology_tool
+    signal_id: measurement_repeatability_nm
+    expected_interval_s: 1.0
+  - equipment_type: metrology_tool
+    signal_id: stage_position_error_nm
+    expected_interval_s: 0.05
+  - equipment_type: metrology_tool
+    signal_id: stage_vibration_rms_nm
+    expected_interval_s: 1.0
+  - equipment_type: mr_muf_molder
+    signal_id: mold_pressure_kpa
+    expected_interval_s: 0.1
+  - equipment_type: mr_muf_molder
+    signal_id: mold_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: oht_vehicle
+    signal_id: drive_motor_current_a
+    expected_interval_s: 0.05
+  - equipment_type: oht_vehicle
+    signal_id: position_tracking_error_mm
+    expected_interval_s: 0.05
+  - equipment_type: oht_vehicle
+    signal_id: vehicle_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: robot_cell_proxy
+    signal_id: joint_motor_current_a
+    expected_interval_s: 0.05
+  - equipment_type: robot_cell_proxy
+    signal_id: joint_torque_nm
+    expected_interval_s: 0.05
+  - equipment_type: robot_cell_proxy
+    signal_id: tcp_position_error_mm
+    expected_interval_s: 0.05
+  - equipment_type: thermal_furnace
+    signal_id: chamber_pressure_pa
+    expected_interval_s: 0.1
+  - equipment_type: thermal_furnace
+    signal_id: zone_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: thermal_furnace
+    signal_id: zone_uniformity_delta_c
+    expected_interval_s: 0.25
+  - equipment_type: tsv_via_tool
+    signal_id: bath_ph
+    expected_interval_s: 0.25
+  - equipment_type: tsv_via_tool
+    signal_id: bath_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: tsv_via_tool
+    signal_id: filter_dp_kpa
+    expected_interval_s: 1.0
+  - equipment_type: utility_air_handler
+    signal_id: filter_differential_pressure_pa
+    expected_interval_s: 5.0
+  - equipment_type: utility_air_handler
+    signal_id: supply_air_humidity_pct
+    expected_interval_s: 5.0
+  - equipment_type: utility_air_handler
+    signal_id: supply_air_temperature_c
+    expected_interval_s: 5.0
+  - equipment_type: utility_chiller
+    signal_id: return_water_temperature_c
+    expected_interval_s: 5.0
+  - equipment_type: utility_chiller
+    signal_id: supply_pressure_kpa
+    expected_interval_s: 5.0
+  - equipment_type: utility_chiller
+    signal_id: supply_water_temperature_c
+    expected_interval_s: 5.0
+  - equipment_type: utility_gas_cabinet
+    signal_id: cabinet_exhaust_flow_m3_h
+    expected_interval_s: 5.0
+  - equipment_type: utility_gas_cabinet
+    signal_id: gas_detector_ppm
+    expected_interval_s: 0.25
+  - equipment_type: utility_gas_cabinet
+    signal_id: line_pressure_kpa
+    expected_interval_s: 0.25
+  - equipment_type: utility_pump
+    signal_id: bearing_temperature_c
+    expected_interval_s: 5.0
+  - equipment_type: utility_pump
+    signal_id: bearing_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: utility_pump
+    signal_id: discharge_pressure_kpa
+    expected_interval_s: 5.0
+  - equipment_type: utility_scrubber
+    signal_id: outlet_residual_gas_ppm
+    expected_interval_s: 5.0
+  - equipment_type: utility_scrubber
+    signal_id: reagent_tank_level_pct
+    expected_interval_s: 5.0
+  - equipment_type: utility_scrubber
+    signal_id: scrubber_liquid_ph
+    expected_interval_s: 5.0
+  - equipment_type: utility_upw_skid
+    signal_id: supply_pressure_kpa
+    expected_interval_s: 5.0
+  - equipment_type: utility_upw_skid
+    signal_id: toc_ppb
+    expected_interval_s: 5.0
+  - equipment_type: utility_upw_skid
+    signal_id: upw_resistivity_mohm_cm
+    expected_interval_s: 5.0
+  - equipment_type: wafer_grinder
+    signal_id: coolant_temperature_c
+    expected_interval_s: 1.0
+  - equipment_type: wafer_grinder
+    signal_id: grinding_force_n
+    expected_interval_s: 0.1
+  - equipment_type: wafer_grinder
+    signal_id: spindle_vibration_rms_mm_s
+    expected_interval_s: 1.0
+  - equipment_type: wafer_loadport_stocker
+    signal_id: bearing_temp_c
+    expected_interval_s: 1.0
+  - equipment_type: wafer_loadport_stocker
+    signal_id: motor_torque_nm
+    expected_interval_s: 0.05
+  - equipment_type: wafer_loadport_stocker
+    signal_id: servo_motor_current_a
+    expected_interval_s: 0.05
+  - equipment_type: wafer_sorter
+    signal_id: chuck_temperature_c
+    expected_interval_s: 0.25
+  - equipment_type: wafer_sorter
+    signal_id: leakage_current_ua
+    expected_interval_s: 0.1
+  - equipment_type: wafer_sorter
+    signal_id: probe_contact_resistance_mohm
+    expected_interval_s: 0.1
+  - equipment_type: wet_clean_bench
+    signal_id: bath_resistivity_mohm_cm
+    expected_interval_s: 0.25
+  - equipment_type: wet_clean_bench
+    signal_id: bath_temperature_c
+    expected_interval_s: 0.1
+  - equipment_type: wet_clean_bench
+    signal_id: tank_pressure_kpa
+    expected_interval_s: 0.1
