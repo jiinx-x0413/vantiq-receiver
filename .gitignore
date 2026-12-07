@@ -41,3 +41,6 @@ Thumbs.db
 
 # measurement results
 results/
+
+# offline replay outputs (regenerable via tools/replay_test1.py, §10.3)
+out/
