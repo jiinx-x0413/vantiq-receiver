@@ -1,8 +1,16 @@
 """5번 수신 프로그램 entrypoint (2차 시험).
 
 FastAPI `app` + lifespan (composition startup/shutdown).
-- 제품 평면: health + run 제어 (/run/start|end, /status → 127.0.0.1:8090 바인딩은 배포에서)
-- 수신 평면: gateway_ingest 마운트 (Kafka/MQTT 구독 + REST 8080/8081, 즉시 2xx)
+- 제품 평면: health + run 제어 + 조회 (/run/start|end, /status, /latest,
+  /events → 127.0.0.1:8090 바인딩은 배포에서)
+- 수신 평면: gateway_ingest 마운트 (Kafka/MQTT lane + REST 8080/8081,
+  즉시 2xx)
+
+포트 (configs/receiver2.json, 방화벽은 11.3절):
+- 8080 (0.0.0.0): 시험1 REST /api/v1/telemetry/<설비> — 1번에서만 허용
+- 8081 (0.0.0.0): 시험2 REST /api/v1/report/<설비> — 3번에서만 허용
+- 8090 (127.0.0.1): 제어·조회 — 5번 안에서만
+같은 app을 3개 포트에 올린다. 경로는 path로 구분되므로 충돌 없다.
 """
 
 from __future__ import annotations
@@ -98,15 +106,72 @@ async def _gateway_submit(raw) -> None:
     raise GatewayInactive("receiver ingest inactive (no run open)")
 
 
-app.mount("/", build_gateway_app(_gateway_submit))
+async def _report_submit(item) -> None:
+    """시험2 묶음 REST (:8081) → 수신 프로그램 ① (6.1절)."""
+    comp = get_composition()
+    if comp.receiver is None:
+        raise GatewayInactive("report lane inactive (no run open)")
+    body = item.get("body", {}) if isinstance(item, dict) else {}
+    headers = item.get("headers", {}) if isinstance(item, dict) else {}
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc)
+    iso = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    comp.receiver.ingest_report(body, dict(headers or {}),
+                               protocol="REST", received_at=iso)
+
+
+app.mount("/", build_gateway_app(_gateway_submit,
+                                 submit_report=_report_submit))
+
+
+def _ports() -> tuple:
+    """(rest1_port, rest1_bind, rest2_port, rest2_bind, ctl_port, ctl_bind)."""
+    import json as _json
+
+    conf = {}
+    try:
+        conf = _json.loads((Path(__file__).resolve().parent
+                            / "configs" / "receiver2.json").read_text(
+                                encoding="utf-8"))
+    except Exception:
+        pass
+    import os as _os
+    rest1 = int(_os.getenv("REST_PORT_1", conf.get("rest_port_test1", 8080)))
+    rest2 = int(_os.getenv("REST_PORT_2", conf.get("rest_port_test2", 8081)))
+    ctl = int(_os.getenv("CONTROL_PORT", _os.getenv("PORT",
+                                                   conf.get("control_port",
+                                                            8090))))
+    return rest1, "0.0.0.0", rest2, "0.0.0.0", ctl, "127.0.0.1"
+
+
+def serve_all() -> None:
+    """같은 app을 3개 포트에 올린다 (스레드별 uvicorn+루프)."""
+    import threading as _th
+
+    import uvicorn as _uv
+
+    rest1, bind1, rest2, bind2, ctl, bindc = _ports()
+    targets = [(bind1, rest1), (bind2, rest2), (bindc, ctl)]
+    # 같은 포트 중복 제거 (개발 편의)
+    seen = []
+    for host, port in targets:
+        if (host, port) not in seen:
+            seen.append((host, port))
+    servers = []
+    for host, port in seen:
+        cfg = _uv.Config(app, host=host, port=port, log_level="warning")
+        servers.append(_uv.Server(cfg))
+    threads = []
+    for srv in servers:
+        t = _th.Thread(target=srv.run, daemon=True)
+        t.start()
+        threads.append(t)
+    try:
+        for t in threads:
+            t.join()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
-    import os
-
-    import uvicorn
-
-    # 11.1절: 제어 127.0.0.1:8090이 기본. PORT가 있으면 그것을 쓴다.
-    _port = int(os.getenv("PORT", os.getenv("CONTROL_PORT", "8090")))
-    _host = os.getenv("HOST", "127.0.0.1")
-    uvicorn.run("main:app", host=_host, port=_port)
+    serve_all()

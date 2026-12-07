@@ -34,9 +34,25 @@ class ReceiverComposition:
         self.receiver = None  # run start 시 (run_id, test)로 생성
         self.gateway_ingress = None
         self.vantiq_ingress = None
+        self.lanes = None  # LaneManager (시험별 broker lane, broker_lanes)
+        self._started = False
 
     async def startup(self) -> None:
-        # 수신 lane을 연다. Kafka/MQTT 어댑터는 브로커가 있을 때 붙는다.
+        if self._started:
+            return  # 3포트 serve_all에서 lifespan이 3번 돌므로 1회만
+        self._started = True
+        # plan_hash 결선 (422 PlanHashMismatch용, 11.1절)
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            conf = _json.loads((_Path(__file__).resolve().parent.parent
+                                / "configs" / "receiver2.json").read_text(
+                                    encoding="utf-8"))
+            if conf.get("plan_hash"):
+                self.control.plan_hash = str(conf["plan_hash"])
+        except Exception:
+            pass
+        # 수신 lane을 연다. Kafka/MQTT 어댑터는 broker가 있을 때 붙는다.
         # REST는 마운트된 gateway 라우터로 즉시 받는다 (즉시 2xx).
         import time as _time
 
@@ -175,8 +191,21 @@ class ReceiverComposition:
 
     # -- run 제어에서 호출 --
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
+        from app.services.receiver2.broker_lanes import LaneManager
         from app.services.receiver2.service import ReceiverService
 
+        # 이전 lane 정지 후 시험별 lane 기동 (끝-offset 재할당, 4.1절)
+        try:
+            if self.lanes is not None:
+                self.lanes.stop()
+        except Exception:
+            pass
+        self.lanes = None
+        if self.receiver is not None:
+            try:
+                self.receiver.stop()
+            except Exception:
+                pass
         results = "./results"
         body = dict(body or {})
         self.receiver = ReceiverService(
@@ -186,7 +215,36 @@ class ReceiverComposition:
             arrivals_every=int(body.get("ArrivalsEvery", 100) or 100),
         )
         self.receiver.start()
+        try:
+            self.lanes = LaneManager(self.receiver)
+            self.lanes.start(int(test))
+        except Exception as exc:
+            log.warning("lanes start failed: %s", exc)
         return self.receiver
+
+    def stop_lanes(self) -> None:
+        try:
+            if self.lanes is not None:
+                self.lanes.stop()
+        except Exception:
+            pass
+        self.lanes = None
+
+    def lanes_readiness(self, timeout_s: float = 30.0) -> dict:
+        try:
+            if self.lanes is not None:
+                return self.lanes.readiness(timeout_s)
+        except Exception:
+            pass
+        return {"kafka": False, "mqtt": False, "rest": True, "ready": False}
+
+    def lanes_stats(self) -> dict:
+        try:
+            if self.lanes is not None:
+                return self.lanes.stats()
+        except Exception:
+            pass
+        return {}
 
     def latest(self, limit: int = 700, equipment: str = "") -> dict:
         if self.receiver is None:

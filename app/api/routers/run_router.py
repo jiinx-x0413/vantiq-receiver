@@ -6,15 +6,18 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from app.composition import get_composition
-from app.services.receiver2.control import RunControl
 
 router = APIRouter(tags=["run-control"])
-_control = RunControl(results_dir="./results")
+
+
+def _control():
+    """단일 RunControl (composition 소유, plan_hash 결선됨)."""
+    return get_composition().control
 
 
 @router.post("/run/start")
 def run_start(body: dict):
-    out = _control.start(body)
+    out = _control().start(body)
     status = out.pop("status", 200)
     if status == 200:
         # 수신 처리부를 연다 (Test 1=묶기·판단, 2=묶음 해석).
@@ -23,18 +26,56 @@ def run_start(body: dict):
                 body.get("RunId", ""), int(body.get("Test", 1)), body)
         except Exception:
             pass
+        # 11.1절 Ready: Kafka 할당 + MQTT SUBACK + REST 대기 (최대 30초).
+        # 준비 전에 송신이 시작되면 첫 상태신호를 놓친다.
+        try:
+            ready = get_composition().lanes_readiness(30.0)
+        except Exception:
+            ready = {"ready": False}
+        if not ready.get("ready"):
+            return JSONResponse(status_code=503, content={
+                "Ready": False, "lanes": ready,
+                "Error": "NotReady",
+            })
+        out = {"Ready": True, "lanes": ready}
     return JSONResponse(status_code=status, content=out)
 
 
 @router.post("/run/end")
 def run_end(body: dict):
+    import time as _time
+
     comp = get_composition()
     totals = {}
     if comp.receiver is not None:
         try:
+            # 11.1절: 받는 모든 경로에서 quiet_s 동안 받은 것이 없을 때까지
+            # 받은 뒤 종료 처리. 상한 30초 (무한 대기 방지).
+            try:
+                import json as _cfg_json
+                from pathlib import Path as _cfg_path
+                _conf = _cfg_json.loads(
+                    (_cfg_path(__file__).resolve().parents[3]
+                     / "configs" / "receiver2.json").read_text(
+                         encoding="utf-8"))
+                quiet_s = float(_conf.get("end_drain_quiet_s", 5) or 5)
+            except Exception:
+                quiet_s = 5.0
+            deadline = _time.monotonic() + 30.0
+            while (comp.receiver.idle_s() < quiet_s
+                   and _time.monotonic() < deadline):
+                _time.sleep(0.2)
             # 5.6-9·10: 남은 타이머 + 열린 묶음 end 닫힘 후 Totals
+            # (finish_test1이 flush_counts·적재·기록 flush까지 수행)
             comp.receiver.finish_test1(body.get("EndedAt"))
-            comp.receiver.flush_counts()
+            try:
+                comp.receiver.stop()
+            except Exception:
+                pass
+            try:
+                comp.stop_lanes()
+            except Exception:
+                pass
             # 8절/10절: DB 쓰기·CPU는 별도 lane이 없으면 빈 기록이라도 남긴다
             import json as _json
             from pathlib import Path as _Path
@@ -53,7 +94,7 @@ def run_end(body: dict):
         except Exception:
             pass
         totals = comp.receiver.counters.totals()
-    out = _control.end(body, totals=totals)
+    out = _control().end(body, totals=totals)
     status = out.pop("status", 200)
     return JSONResponse(status_code=status, content=out)
 
@@ -66,7 +107,7 @@ def run_status():
         received = sum(comp.receiver.counters.received.values())
         queue_len = comp.receiver.input_queue.qsize()
         events = comp.receiver.event_queue.qsize()
-    return _control.status(received=received, queue=queue_len, events=events)
+    return _control().status(received=received, queue=queue_len, events=events)
 
 
 @router.get("/latest")
@@ -161,9 +202,21 @@ def run_checks():
         out["results_dir"] = {"writable": False,
                               "error": f"{type(exc).__name__}: {exc}"}
 
-    backend = os.getenv("DATABASE", "postgres")
-    target = {"host": "127.0.0.1", "port": 9042} if backend == "cassandra" \
-        else {"host": "localhost", "port": 5432}
+    from app.services.receiver2.db_backends import selected_backend
+    backend = selected_backend()
+    if backend == "cassandra":
+        target = {"host": "127.0.0.1", "port": 9042}
+    elif backend == "postgres":
+        target = {"host": "localhost", "port": 5432}
+    else:
+        import urllib.parse as _up
+        from app.services.questdb.questdb_service import resolve_url
+        try:
+            parts = _up.urlparse(resolve_url() or "http://localhost:9000")
+            target = {"host": parts.hostname or "localhost",
+                      "port": parts.port or 9000}
+        except Exception:
+            target = {"host": "localhost", "port": 9000}
     sender = os.getenv("SENDER", "192.168.0.11")
     edge = os.getenv("EDGE", "192.168.0.13")
     # 5곳 동시 프로브 (순차 대기를 없앤다).
@@ -191,6 +244,15 @@ def run_checks():
     comp = get_composition()
     out["gateway"] = {"lane_open": comp.gateway_ingress is not None}
     out["run"] = {"run_id": comp.control.run_id, "state": comp.control.state}
+    try:
+        out["lanes"] = comp.lanes_stats()
+    except Exception:
+        out["lanes"] = {}
+    try:
+        if comp.receiver is not None:
+            out["load_backend"] = comp.receiver._load.backend_status()
+    except Exception:
+        pass
     return out
 
 

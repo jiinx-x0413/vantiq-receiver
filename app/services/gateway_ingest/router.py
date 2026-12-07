@@ -29,6 +29,7 @@ _EQUIPMENT_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]*_\d{3}$")
 def build_gateway_app(
     submit: Callable[[Any], Awaitable[None]],
     max_body_bytes: int = 1_048_576,
+    submit_report: Callable[[Any], Awaitable[None]] | None = None,
 ) -> FastAPI:
     from app.services.gateway_ingest.types import (
         BackpressureFull,
@@ -93,6 +94,68 @@ def build_gateway_app(
             return JSONResponse(
                 status_code=503,
                 content={"detail": "gateway mode inactive"},
+            )
+        except BackpressureFull:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "queue full"},
+                headers={"Retry-After": "1"},
+            )
+        _measurement().record_latency(
+            stage="gateway_receive",
+            seconds=time.perf_counter() - started_s,
+            protocol="rest",
+            sample_key=equipment_id,
+        )
+        return {"accepted": True}
+
+    @app.post("/api/v1/report/{equipment_id}", status_code=202)
+    async def ingest_report(equipment_id: str, request: Request) -> Any:
+        """시험2 묶음 보고서 (6.1절, :8081). 받은 즉시 2xx, 처리는 뒤에."""
+        started_s = time.perf_counter()
+        if not _EQUIPMENT_ID_RE.match(equipment_id):
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"invalid equipment_id: {equipment_id!r}"},
+            )
+        body: bytes = await request.body()
+        if len(body) > max_body_bytes:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "payload too large"},
+            )
+        try:
+            doc = try_parse_json_object(body)
+        except Exception:
+            doc = None
+        if not isinstance(doc, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "invalid JSON body"},
+            )
+        dialect = (request.headers.get("x-schema-dialect")
+                   or "fab_report_v1")
+        run_id = (request.headers.get("x-run-id")
+                  or request.headers.get("run-id")
+                  or doc.get("RunId"))
+        headers = {"X-Schema-Dialect": dialect}
+        if run_id:
+            headers["X-Run-Id"] = run_id
+        if submit_report is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "report lane inactive"},
+            )
+        try:
+            await submit_report({
+                "equipment_id": equipment_id,
+                "body": doc,
+                "headers": headers,
+            })
+        except GatewayInactive:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "report lane inactive"},
             )
         except BackpressureFull:
             return JSONResponse(

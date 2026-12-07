@@ -31,6 +31,7 @@ from pathlib import Path
 
 from app.services.receiver2.event_log import EventLog
 from app.services.receiver2.load_manager import LoadManager
+from app.services.receiver2.cpu_sampler import CpuSampler
 from app.services.receiver2.omni_publisher import OmniPublisher
 from app.services.receiver2.record_writer import RecordWriter
 
@@ -123,8 +124,12 @@ class ReceiverService:
         self._sec_buckets: dict = defaultdict(lambda: defaultdict(int))
         self._sec_queue: dict = {}
         self._sec_gap: dict = {}
+        self._last_arr_ms: dict = {}  # 설비별 직전 도착 (MaxGapMs용, 9절)
+        self._sec_maxgap: dict = defaultdict(dict)  # sec -> {설비: max gap}
+        self._last_activity = time.monotonic()  # 종료 5초 drain용 (11.1절)
         self._engine = None
         self._lock = threading.Lock()
+        self._cpu = CpuSampler(record_writer=None)  # start()에서 기록 연결
         # -- 별도 스레드 3종 (처리부 I/O 제거) --
         # 수치는 configs/receiver2.json (코드 수정 없이 변경, 11.2절).
         conf = _rx2_conf()
@@ -221,8 +226,21 @@ class ReceiverService:
 
     # -- 수신부 진입점: 도착시각(단조시계 UTC ms) + run-id를 붙여 큐에 넣는다.
     #    REST는 2xx 먼저 응답 후 호출한다 (3절). 버리지 않는다. --
+    def touch_activity(self) -> None:
+        try:
+            self._last_activity = time.monotonic()
+        except Exception:
+            pass
+
+    def idle_s(self) -> float:
+        try:
+            return time.monotonic() - self._last_activity
+        except Exception:
+            return 0.0
+
     def submit_bundle(self, item: dict) -> None:
         self.counters.inc_received(str(item.get("Protocol", "REST")))
+        self.touch_activity()
         self.input_queue.put(item)  # unbounded: 수신대기로 역압 (3절)
         try:
             depth = self.input_queue.qsize()
@@ -243,9 +261,21 @@ class ReceiverService:
         }
         self.submit_bundle(item)
 
+    def ingest_report(self, body: dict, headers: dict | None = None,
+                      protocol: str = "REST",
+                      received_at: str | None = None) -> None:
+        """시험2 묶음 보고서 수신 (6.1절). Body가 fab_report_v1 원형."""
+        self.submit_bundle({
+            "Protocol": protocol,
+            "ReceivedAt": received_at or _utc_now_iso(),
+            "Body": body,
+            "Headers": dict(headers or {}),
+        })
+
     def submit_event(self, item: dict) -> None:
         # 시험2 이벤트②는 입력큐를 거치지 않고 즉시 이벤트큐로 (6.2절).
         # 같은 EventId 재전송은 처음 것만 반영하고 중복 파일에 둔다.
+        self.touch_activity()
         body = item.get("Body", {})
         eid = body.get("EventId")
         if eid is not None:
@@ -264,10 +294,19 @@ class ReceiverService:
 
     def start(self) -> None:
         self._worker.start()
+        try:
+            self._cpu = CpuSampler(record_writer=self._record)
+            self._cpu.start()
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop.set()
         self._worker.join(timeout=10)
+        try:
+            self._cpu.stop()
+        except Exception:
+            pass
         try:
             self._load.stop()
         except Exception:
@@ -383,12 +422,34 @@ class ReceiverService:
                 "ArrivedAt": item.get("ReceivedAt"),
                 "Protocol": item.get("Protocol"),
             })
-        # counts.jsonl 1초 버킷 (9절) — 초 단위는 ReceivedAt 기준
+        self._record_counts(str(item.get("Protocol", "REST")),
+                            item.get("ReceivedAt"),
+                            body.get("EquipmentId"))
+
+    def _record_counts(self, protocol: str, received_at: str | None,
+                       equipment) -> None:
+        """counts.jsonl 1초 버킷 (9절, 시험1·2 공통).
+
+        MaxGapMs: 그 1초 동안 받은 메시지와 그 설비의 직전 도착 사이
+        최대 간격 ms. 1초(1000ms) 넘은 설비만 남긴다.
+        """
         try:
-            sec = str(item.get("ReceivedAt", ""))[:19]
+            sec = str(received_at or "")[:19]
             b = self._sec_buckets[sec]
-            b[str(item.get("Protocol", "REST"))] += 1
+            b[protocol] += 1
             self._sec_queue[sec] = self.input_queue.qsize()
+            if equipment and received_at:
+                from app.services.receiver2.reference.messages2 import (
+                    epoch_ms)
+                now_ms = epoch_ms(received_at)
+                prev = self._last_arr_ms.get(equipment)
+                if prev is not None:
+                    gap = now_ms - prev
+                    if gap > 1000:
+                        cur = self._sec_maxgap[sec].get(equipment, 0)
+                        if gap > cur:
+                            self._sec_maxgap[sec][equipment] = gap
+                self._last_arr_ms[equipment] = now_ms
         except Exception:
             pass
 
@@ -414,6 +475,8 @@ class ReceiverService:
             self.counters.seq_out_of_order += 1  # 저장·기록만, 불합격 아님
         self._seq[unit] = max(self._seq[unit], seq)
         self.counters.bundles += 1
+        self._record_counts(str(item.get("Protocol", "REST")),
+                            item.get("ReceivedAt"), unit)
         last_values = {s["SignalId"]: [s["Last"]["Value"],
                                        s["Last"]["SourceTimestamp"]]
                        for s in body.get("Signals", [])}
@@ -493,10 +556,11 @@ class ReceiverService:
                 "Duplicates": 0, "Late": 0, "ParseErrors": 0, "OtherRun": 0,
                 "BundleDuplicates": 0, "EventDuplicates": 0,
                 "QueueLength": self._sec_queue.get(sec, 0),
-                "MaxGapMs": {},
+                "MaxGapMs": dict(self._sec_maxgap.get(sec, {})),
             })
         self._sec_buckets.clear()
         self._sec_queue.clear()
+        self._sec_maxgap.clear()
 
     def _write_run_json(self, obj: dict) -> None:
         with open(self.run_dir / "run.json", "w", encoding="utf-8") as f:
