@@ -1,0 +1,3 @@
+# Windows batch files must stay CRLF: LF-only breaks cmd.exe parsing
+# (it splits lines and executes fragments). ASCII-only inside .bat too.
+*.bat text eol=crlf
