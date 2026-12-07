@@ -10,19 +10,17 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-
 
 def _ensure_reference_path() -> None:
-    # reference/catalog2.py の RULES=.../receiver2/rules2 誤りを
-    # リポジトリ直下 rules2 に向け直す。参照ファイル自体は改変しない。
+    # reference/catalog2.py의 RULES를 규칙 홈(data/rules2, RULES_DIR 우선)으로
+    # 돌려놓는다. 참조 파일 자체는改変하지 않는다.
     try:
         from app.services.receiver2.reference import catalog2 as _c
-        _rules = _REPO_ROOT / "rules2"
+        from app.services.receiver2.rules_dir import resolve_rules_dir
+        _rules = resolve_rules_dir()
         if _rules.is_dir():
             _c.RULES = _rules
             try:

@@ -91,7 +91,7 @@ class QuestDBWriter:
         self._n_samples = self._n_bundles = self._n_events = 0
         rec = {"Rows": {"samples": n_s, "bundles": n_b, "events": n_e},
                "Ms": round(ms, 3)}
-        stamp = time.strftime("%Y-%m-%DT%H:%M:%SZ", time.gmtime())
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if self._db_jsonl is not None:
             try:
                 self._db_jsonl.append("db.jsonl", {**rec, "Time": stamp})

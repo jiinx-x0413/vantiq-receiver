@@ -195,7 +195,7 @@ class QuestDBService:
             return
         try:
             import time as _t
-            stamp = _t.strftime("%Y-%m-%DT%H:%M:%SZ", _t.gmtime())
+            stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime())
             self._db_jsonl.append("db.jsonl",
                                   {**rec, "Time": stamp, "backend": "questdb"})
         except Exception:

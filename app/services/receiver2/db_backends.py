@@ -242,7 +242,7 @@ class _LegacyBackend:
         if not self._ok:
             rec["skipped"] = self._reason
         try:
-            stamp = _t.strftime("%Y-%m-%DT%H:%M:%SZ", _t.gmtime())
+            stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime())
             if self._db_jsonl is not None:
                 self._db_jsonl.append("db.jsonl", {**rec, "Time": stamp})
         except Exception:

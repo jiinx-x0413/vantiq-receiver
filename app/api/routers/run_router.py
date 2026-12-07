@@ -174,10 +174,12 @@ def run_checks():
     try:
         import yaml
 
+        from app.services.receiver2.rules_dir import resolve_rules_dir
+        rules_home = resolve_rules_dir()
         for name in ("rules2", "events2", "relations"):
-            p = root / "rules2" / f"{name}.yaml"
+            p = rules_home / f"{name}.yaml"
             rules[name] = p.is_file()
-        rel = yaml.safe_load((root / "rules2" / "relations.yaml").read_text(
+        rel = yaml.safe_load((rules_home / "relations.yaml").read_text(
             encoding="utf-8"))
         cfg = __import__("json").loads((root / "configs" / "receiver2.json").read_text(
             encoding="utf-8"))
