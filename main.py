@@ -15,11 +15,21 @@ FastAPI `app` + lifespan (composition startup/shutdown).
 
 from __future__ import annotations
 
+import logging
+import os as _os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
+
+logging.basicConfig(
+    level=getattr(logging,
+                  (_os.getenv("LOG_LEVEL", "INFO") or "INFO").upper(),
+                  logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 
 from app.api.routers.health_router import router as health_router
 from app.api.routers.run_router import router as run_router

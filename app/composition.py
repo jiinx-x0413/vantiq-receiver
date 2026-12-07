@@ -154,40 +154,89 @@ class ReceiverComposition:
                 log.warning("summary failed: %s", exc)
 
     def _log_summary(self) -> None:
-        """relay summary 박스와 같은 역할. 5초마다 1박스 (10절 측정용)."""
+        """relay summary 박스와 같은 역할. 5초마다 1박스 (터미널 가시성).
+
+        in(수신) · save/load(DB 적재) · sent(sim 전송) · drop을 한눈에.
+        프로토콜별(kafka/mqtt/rest) 카운터도 lane 행에 표시한다.
+        """
         import time as _time
 
-        db = os.getenv("DATABASE", "questdb") or "questdb"
-        if self.receiver is None:
-            total_in = 0
-            line1 = "receiver summary [idle]"
-            line2 = "SRC:wait -> MK:- -> DB:%s -> OUT:omniverse" % db
-            line3 = "in +0 (0) | bundle +0 | event +0 | drop +0 | depth 0 | tps 0.0"
-            line4 = "dup 0 | late 0 | parse 0 | other-run 0"
-        else:
-            r = self.receiver
-            c = r.counters
-            elapsed = max(_time.monotonic() - c.started_at, 1.0)
-            total_in = sum(c.received.values())
-            drop = (c.duplicates + c.parse_errors + c.other_run
-                    + c.bundle_duplicates + c.event_duplicates)
-            depth = r.input_queue.qsize()
-            src = "pc1" if r.test == 1 else "edge3"
-            mk = "bucket+judge" if r.test == 1 else "parse"
-            line1 = "receiver summary [test=%d run=%s]" % (r.test, r.run_id)
-            line2 = "SRC:%s -> MK:%s -> DB:%s -> OUT:omniverse" % (src, mk, db)
-            line3 = ("in +%d (%d) | bundle +%d | event +%d | drop +%d | "
-                     "depth %d | tps %.1f" % (
-                         total_in, total_in, c.bundles, c.events,
-                         drop, depth, total_in / elapsed))
-            line4 = ("dup %d | late %d | parse %d | other-run %d | "
-                     "seq-ooo %d | b-dup %d | e-dup %d" % (
-                         c.duplicates, c.late, c.parse_errors, c.other_run,
-                         c.seq_out_of_order, c.bundle_duplicates,
-                         c.event_duplicates))
+        from app.services.receiver2.db_backends import selected_backend
+        try:
+            db = selected_backend()
+        except Exception:
+            db = os.getenv("DATABASE", "questdb") or "questdb"
         bar = "+" + "-" * 66 + "+"
-        log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n| %-64s |\n| %-64s |\n%s",
-                 bar, line1, line2, bar, line3, line4, bar)
+        if self.receiver is None:
+            log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n"
+                     "| %-64s |\n%s",
+                     bar, "receiver summary [idle]",
+                     "SRC:wait -> MK:- -> DB:%s -> OUT:omniverse" % db,
+                     bar, "kafka - | mqtt - | rest -   "
+                     "waiting for run start (POST /run/start)", bar)
+            return
+        r = self.receiver
+        c = r.counters
+        elapsed = max(_time.monotonic() - c.started_at, 1.0)
+        try:
+            recv = dict(c.received)
+        except Exception:
+            recv = {}
+        total_in = sum(recv.values())
+        drop = (c.duplicates + c.parse_errors + c.other_run
+                + c.bundle_duplicates + c.event_duplicates)
+        try:
+            depth = (r.input_queue.qsize() + r._load.depth()
+                     + r._record.depth())
+        except Exception:
+            depth = r.input_queue.qsize()
+        try:
+            last_db = dict(getattr(r._load, "last_rec", {}) or {})
+            rows = dict(last_db.get("Rows", {}) or {})
+            db_ms = last_db.get("Ms", 0)
+            db_note = (" skipped(%s)" % last_db.get("skipped")
+                       if last_db.get("skipped") else "")
+        except Exception:
+            rows, db_ms, db_note = {}, 0, ""
+        try:
+            omni = r._omni
+            sent = (getattr(omni, "pushed_msgs", 0),
+                    getattr(omni, "pushed_batches", 0),
+                    getattr(omni, "push_errors", 0))
+            push_on = "on" if getattr(omni, "enabled", False) else "off"
+        except Exception:
+            sent, push_on = (0, 0, 0), "?"
+        try:
+            lane_err = sum(
+                (v.get("errors", 0) if isinstance(v, dict) else 0)
+                for v in (self.lanes_stats() or {}).values())
+        except Exception:
+            lane_err = 0
+        src = "pc1" if r.test == 1 else "edge3"
+        mk = "bucket+judge" if r.test == 1 else "parse"
+        line1 = "receiver summary [test=%d run=%s]" % (r.test, r.run_id)
+        line2 = "SRC:%s -> MK:%s -> DB:%s -> OUT:omniverse(push %s)" % (
+            src, mk, db, push_on)
+        line3 = "kafka +%d | mqtt +%d | rest +%d | lane-err %d" % (
+            recv.get("Kafka", 0), recv.get("MQTT", 0),
+            recv.get("REST", 0), lane_err)
+        line4 = ("in +%d (%d) | bundle +%d | event +%d | drop +%d | "
+                 "depth %d | tps %.1f" % (
+                     total_in, total_in, c.bundles, c.events,
+                     drop, depth, total_in / elapsed))
+        line5 = ("save+load +%d rows (s:%d/b:%d/e:%d %.0fms%s) | "
+                 "sent +%d (%d batches, err %d)" % (
+                     sum(rows.values()), rows.get("samples", 0),
+                     rows.get("bundles", 0), rows.get("events", 0),
+                     db_ms or 0, db_note, sent[0], sent[1], sent[2]))
+        line6 = ("dup %d | late %d | parse %d | other-run %d | "
+                 "seq-ooo %d | b-dup %d | e-dup %d" % (
+                     c.duplicates, c.late, c.parse_errors, c.other_run,
+                     c.seq_out_of_order, c.bundle_duplicates,
+                     c.event_duplicates))
+        log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n| %-64s |\n"
+                 "| %-64s |\n| %-64s |\n| %-64s |\n%s",
+                 bar, line1, line2, bar, line3, line4, line5, line6, bar)
 
     # -- run 제어에서 호출 --
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:

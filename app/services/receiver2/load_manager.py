@@ -44,6 +44,7 @@ class LoadManager:
         self._bulk_rows = max(bulk_rows, 1000)
         self.queued = 0
         self.flushed_rows = 0
+        self.last_rec: dict = {}  # 마지막 flush 기록 (summary 박스용)
         self._pending_rows = 0  # 이번 flush 구간의 행수
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._loop, daemon=True,
@@ -127,6 +128,7 @@ class LoadManager:
     def _flush_count(self) -> None:
         try:
             rec = self._backend.flush()
+            self.last_rec = dict(rec)
             self.flushed_rows += sum(rec.get("Rows", {}).values())
         except Exception:
             pass
