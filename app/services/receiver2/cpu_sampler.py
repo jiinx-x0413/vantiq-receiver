@@ -69,6 +69,7 @@ class CpuSampler:
             self._cores = int(os.cpu_count() or 0)
         except Exception:
             self._cores = 0
+        self.last: dict = {}  # 최근 측정값 (summary 박스용)
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._loop, daemon=True,
                                         name="cpu-sampler")
@@ -98,6 +99,8 @@ class CpuSampler:
             except Exception:
                 pct = None
             prev, prev_wall = cur, wall
+            mem = _process_mem_mb()
+            self.last = {"cpu": pct, "mem": mem, "cores": self._cores}
             if self._record is None:
                 continue
             try:
@@ -105,8 +108,7 @@ class CpuSampler:
                 self._record.append("cpu.jsonl", {
                     "Time": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()),
                     "Cores": self._cores,
-                    "Receiver": {"CpuPct": pct,
-                                 "MemMB": _process_mem_mb()},
+                    "Receiver": {"CpuPct": pct, "MemMB": mem},
                     "Omniverse": {"CpuPct": None, "MemMB": None},
                     "note": ("omniverse runs in the Kit process; "
                              "sample it there on the same 2s cadence"),

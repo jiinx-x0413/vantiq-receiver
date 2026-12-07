@@ -234,9 +234,24 @@ class ReceiverComposition:
                      c.duplicates, c.late, c.parse_errors, c.other_run,
                      c.seq_out_of_order, c.bundle_duplicates,
                      c.event_duplicates))
+        # 10절 측정지표 행: 묶음당 처리 시간 + CPU (전체 코어 대비 %)
+        try:
+            lat = r.latency_stats()
+        except Exception:
+            lat = {"n": 0, "avg": 0.0, "p95": 0.0, "max": 0.0}
+        try:
+            cpu = dict(getattr(getattr(r, "_cpu", None), "last", {}) or {})
+        except Exception:
+            cpu = {}
+        line7 = ("proc lat avg %.1fms p95 %.1fms (n=%d) | "
+                 "cpu %s%% mem %sMB" % (
+                     lat.get("avg", 0.0), lat.get("p95", 0.0),
+                     lat.get("n", 0),
+                     cpu.get("cpu", "-"), cpu.get("mem", "-")))
         log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n| %-64s |\n"
-                 "| %-64s |\n| %-64s |\n| %-64s |\n%s",
-                 bar, line1, line2, bar, line3, line4, line5, line6, bar)
+                 "| %-64s |\n| %-64s |\n| %-64s |\n| %-64s |\n%s",
+                 bar, line1, line2, bar, line3, line4, line5, line6,
+                 line7, bar)
 
     # -- run 제어에서 호출 --
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:

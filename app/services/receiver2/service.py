@@ -26,7 +26,7 @@ import os
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 from app.services.receiver2.event_log import EventLog
@@ -129,6 +129,10 @@ class ReceiverService:
         self._last_activity = time.monotonic()  # 종료 5초 drain용 (11.1절)
         self._engine = None
         self._lock = threading.Lock()
+        # 10절 묶음당 처리 시간 (최근 2000개 윈도우 + 누적 평균)
+        self._lat = deque(maxlen=2000)
+        self._lat_n = 0
+        self._lat_sum = 0.0
         self._cpu = CpuSampler(record_writer=None)  # start()에서 기록 연결
         # -- 별도 스레드 3종 (처리부 I/O 제거) --
         # 수치는 configs/receiver2.json (코드 수정 없이 변경, 11.2절).
@@ -186,6 +190,10 @@ class ReceiverService:
                     epoch_ms)
                 recv = epoch_ms(summary.get("BuiltAt")) if summary.get(
                     "BuiltAt") else 0
+                # 10절 시험1 묶음당 처리 시간 = ProcessedAt − BuiltAt
+                if recv:
+                    import time as _t
+                    self._note_latency(_t.time() * 1000.0 - recv)
             except Exception:
                 recv = 0
             self._load.submit_report(report, recv)
@@ -203,6 +211,31 @@ class ReceiverService:
             self.run_id, self.t0 or "", self.t_end,
             on_bundle=_on_bundle, on_event=_on_event,
         )
+
+    def _note_latency(self, ms) -> None:
+        """10절 묶음당 처리 시간 기록 (음수·비정상 제외)."""
+        try:
+            ms = float(ms)
+        except Exception:
+            return
+        if not (0 <= ms < 3600000):
+            return
+        with self._lock:
+            self._lat.append(ms)
+            self._lat_n += 1
+            self._lat_sum += ms
+
+    def latency_stats(self) -> dict:
+        """{"n", "avg", "p95", "max"} ms. 시험1=Processed-Built, 시험2=Processed-Received."""
+        with self._lock:
+            buf = sorted(self._lat)
+            n = self._lat_n
+            avg = (self._lat_sum / n) if n else 0.0
+        if not buf:
+            return {"n": n, "avg": round(avg, 1), "p95": 0.0, "max": 0.0}
+        p95 = buf[min(len(buf) - 1, int(len(buf) * 0.95))]
+        return {"n": n, "avg": round(avg, 1), "p95": round(p95, 1),
+                "max": round(buf[-1], 1)}
 
     def _apply_alarm(self, event: dict) -> None:
         """7절 진행중 경보: RAISED면 넣고 CLEARED면 뺀다."""
@@ -500,6 +533,10 @@ class ReceiverService:
             from app.services.receiver2.reference.messages2 import epoch_ms
             recv = epoch_ms(item.get("ReceivedAt")) if item.get(
                 "ReceivedAt") else 0
+            # 10절 시험2 묶음당 처리 시간 = ProcessedAt − ReceivedAt
+            if recv:
+                import time as _t
+                self._note_latency(_t.time() * 1000.0 - recv)
         except Exception:
             recv = 0
         self._load.submit_test2_body(body, recv)
