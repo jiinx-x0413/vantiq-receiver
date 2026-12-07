@@ -141,7 +141,7 @@ class ReceiverComposition:
         """relay summary 박스와 같은 역할. 5초마다 1박스 (10절 측정용)."""
         import time as _time
 
-        db = os.getenv("DATABASE", "postgres")
+        db = os.getenv("DATABASE", "questdb") or "questdb"
         if self.receiver is None:
             total_in = 0
             line1 = "receiver summary [idle]"
@@ -188,11 +188,19 @@ class ReceiverComposition:
         self.receiver.start()
         return self.receiver
 
-    def latest(self, limit: int = 100) -> dict:
+    def latest(self, limit: int = 700, equipment: str = "") -> dict:
         if self.receiver is None:
             return {"latest": {}}
-        snap = self.receiver.snapshot()
-        return {"latest": dict(list(snap.items())[:limit])}
+        try:
+            snap = self.receiver.snapshot(equipment=equipment or None,
+                                          limit=limit)
+        except TypeError:
+            snap = self.receiver.snapshot()
+            items = list(snap.items())[:limit]
+            snap = dict(items)
+            if equipment:
+                snap = {equipment: snap[equipment]} if equipment in snap else {}
+        return {"latest": snap}
 
     def health(self) -> dict:
         return {"ok": True, "service": "vantiq-receiver"}

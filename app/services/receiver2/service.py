@@ -6,20 +6,33 @@ PDF: MES Omniverse PoC 2차 시험 5번 PC 구현 사양서 (JSFLUX) ver.0
 - 공통: 최신값표 1초 스냅샷 + 이벤트 즉시 (7절), 벌크 적재(8절),
   JSONL 기록(9절), 측정(10절), 시작·종료 알림(11절)
 
+도식(5페이지) 대응:
+- 입력큐 1개 + 처리부 스레드 1개: 이 파일 (_loop, 배치 드레인).
+- 기록 큐→기록 스레드: record_writer.RecordWriter (처리부 I/O 제거).
+- 적재 큐→적재 스레드: load_manager.LoadManager → QuestDB 벌크.
+- 최신값표/이벤트: in-memory + GET /latest·/events pull,
+  omni_publisher.OmniPublisher가 sim /api/ingest로 push (relay 호환).
+- 버리지 않는다: 입력·기록·적재 큐 모두 unbounded, push 표시분만
+  cap 초과 시 다음 tick으로 (로깅·기록은 무손실).
+
 판단 참조 구현은 `reference/`에 원본 그대로 둔다
 (bucket.py, refjudge.py, messages2.py, catalog2.py).
-시험1 런타임은 `engine.py`経由で参照Bucket+RefJudgeを使う.
-채점 게이트는 `judge2.py compare` (12.1절) 이다.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
 from collections import defaultdict
 from pathlib import Path
+
+from app.services.receiver2.event_log import EventLog
+from app.services.receiver2.load_manager import LoadManager
+from app.services.receiver2.omni_publisher import OmniPublisher
+from app.services.receiver2.record_writer import RecordWriter
 
 
 class ReceiverCounters:
@@ -37,6 +50,8 @@ class ReceiverCounters:
         self.event_duplicates = 0
         self.bundles = 0  # 처리 수락한 묶음 수 (로그박스용, 채점 외)
         self.events = 0  # 처리 수락한 이벤트 수 (로그박스용, 채점 외)
+        self.dropped_display = 0  # 표시 push에서 밀린 것 (로깅 무관)
+        self.max_depth = 0  # 입력큐 최대 깊이 (역압 지표)
         self.started_at = time.monotonic()
 
     def inc_received(self, protocol: str) -> None:
@@ -64,8 +79,19 @@ def _prim_path(zone: str, unit: str) -> str:
     return f"/World/SemiconductorFab/ProcessZones/{zone}/Equipment/{unit}"
 
 
+def _rx2_conf() -> dict:
+    try:
+        root = Path(__file__).resolve().parents[3]
+        return json.loads((root / "configs" / "receiver2.json").read_text(
+            encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 class ReceiverService:
     """입력큐 1개 + 처리부 1개. 수신·적재·기록·화면은 분리 (3절)."""
+
+    _BATCH_DRAIN = 500  # 한 wake에서 처리할 최대 건수 (순서 유지)
 
     def __init__(
         self,
@@ -87,8 +113,8 @@ class ReceiverService:
         self.arrivals_every = max(int(arrivals_every or 100), 1)
         self.counters = ReceiverCounters()
         self.input_queue: queue.Queue = queue.Queue()  # 시험2는 묶음①만
-        self.event_queue: queue.Queue = queue.Queue()  # 시험1 판단이벤트 + 시험2 이벤트②
-        self.latest: dict = {}  # 설비별 {State, Last, 경보} — 처리부가 씀, 앱이 1초마다 읽음
+        self.event_queue: queue.Queue = queue.Queue()  # 즉시 consume용 미러
+        self.latest: dict = {}  # 설비별 {State, Last, 경보} — 처리부가 씀
         self._alarms: dict = {}  # 설비별 진행중 경보 {(원인, 규칙)} — 7절
         self._seq: dict = defaultdict(int)  # 시험2 Seq 역순 검출용
         self._seen_bundles: set = set()  # 시험2 MessageId 중복용
@@ -99,10 +125,30 @@ class ReceiverService:
         self._sec_gap: dict = {}
         self._engine = None
         self._lock = threading.Lock()
+        # -- 별도 스레드 3종 (처리부 I/O 제거) --
+        # 수치는 configs/receiver2.json (코드 수정 없이 변경, 11.2절).
+        conf = _rx2_conf()
+        self._record = RecordWriter(
+            self.run_dir,
+            batch_size=int(conf.get("record_batch", 1000) or 1000),
+            flush_interval_s=float(conf.get("record_flush_s", 0.2) or 0.2))
+        self._record.start()
+        self._event_log = EventLog()
+        self._load = LoadManager(
+            record_writer=self._record, run_id=run_id, test=test,
+            bulk_rows=conf.get("db_bulk_rows", 50000),
+            interval_s=conf.get("db_bulk_interval_s", 1.0))
+        self._load.start()
+        self._omni = OmniPublisher(
+            snapshot_fn=self.snapshot,
+            events_since_fn=None,
+            interval_s=1.0)  # relay와 동일: 1초 push 고정. 상세는 poll 응답.
+        self._omni.start()
         if self.test == 1 and self.t0:
             self._init_engine()
         self._stop = threading.Event()
-        self._worker = threading.Thread(target=self._loop, daemon=True)
+        self._worker = threading.Thread(target=self._loop, daemon=True,
+                                        name="rx2-process")
         # run.json은 시작 알림 그대로 + 집계는 종료 때 (11.1절)
         if self.manifest:
             self._write_run_json({**self.manifest})
@@ -112,6 +158,7 @@ class ReceiverService:
         from app.services.receiver2.engine import Test1Engine
 
         def _on_bundle(report: dict) -> None:
+            # 처리부 스레드: 메모리 갱신 + 큐 위임만 (I/O 금지)
             try:
                 from app.services.receiver2.reference.bucket import summarize
                 summary = summarize(report, include_runtime=True)
@@ -125,16 +172,27 @@ class ReceiverService:
                     "State": summary.get("State", "UNKNOWN"),
                     "Last": dict(last_values),
                     "Zone": report.get("ProcessZone", ""),
+                    "EquipmentType": report.get("EquipmentType", ""),
                     "Prim": _prim_path(report.get("ProcessZone", ""), unit),
                 }
-            self._write_jsonl("bundles.jsonl", summary)
+            self._record.append("bundles.jsonl", summary)
+            try:
+                from app.services.receiver2.reference.messages2 import (
+                    epoch_ms)
+                recv = epoch_ms(summary.get("BuiltAt")) if summary.get(
+                    "BuiltAt") else 0
+            except Exception:
+                recv = 0
+            self._load.submit_report(report, recv)
 
         def _on_event(event: dict) -> None:
             self.counters.events += 1
             self._apply_alarm(event)
+            self._event_log.put(event)
             with self._lock:
                 self.event_queue.put(event)
-            self._write_jsonl("events.jsonl", event)
+            self._record.append("events.jsonl", event)
+            self._load.submit_event(event)
 
         self._engine = Test1Engine(
             self.run_id, self.t0 or "", self.t_end,
@@ -149,7 +207,8 @@ class ReceiverService:
         key = (cause, rule)
         if state == "RAISED":
             self._alarms[key] = event
-            unit = self.latest.setdefault(cause, {"State": "UNKNOWN", "Last": {}})
+            unit = self.latest.setdefault(cause, {"State": "UNKNOWN",
+                                                 "Last": {}})
             lst = unit.setdefault("ActiveAlarms", [])
             if key not in [tuple(x) for x in lst]:
                 lst.append(list(key))
@@ -157,20 +216,24 @@ class ReceiverService:
             self._alarms.pop(key, None)
             unit = self.latest.get(cause)
             if unit and "ActiveAlarms" in unit:
-                unit["ActiveAlarms"] = [x for x in unit["ActiveAlarms"] if tuple(x) != key]
+                unit["ActiveAlarms"] = [x for x in unit["ActiveAlarms"]
+                                        if tuple(x) != key]
 
     # -- 수신부 진입점: 도착시각(단조시계 UTC ms) + run-id를 붙여 큐에 넣는다.
     #    REST는 2xx 먼저 응답 후 호출한다 (3절). 버리지 않는다. --
     def submit_bundle(self, item: dict) -> None:
         self.counters.inc_received(str(item.get("Protocol", "REST")))
-        self.input_queue.put(item)
+        self.input_queue.put(item)  # unbounded: 수신대기로 역압 (3절)
+        try:
+            depth = self.input_queue.qsize()
+            if depth > self.counters.max_depth:
+                self.counters.max_depth = depth
+        except Exception:
+            pass
 
     def ingest_envelope(self, envelope: dict, protocol: str = "REST",
                         received_at: str | None = None) -> None:
-        """signals행 그대로 {Transport,Topic,Key,Headers,Body} 수신 (12.1절).
-
-        온라인 수신부가 헤더를落とさないための正規入口.
-        """
+        """signals행 그대로 {Transport,Topic,Key,Headers,Body} 수신 (12.1절)."""
         item = {
             "Protocol": protocol,
             "ReceivedAt": received_at or _utc_now_iso(),
@@ -188,36 +251,66 @@ class ReceiverService:
         if eid is not None:
             if eid in self._seen_events:
                 self.counters.event_duplicates += 1
-                self._write_jsonl("events_dup.jsonl", {
+                self._record.append("events_dup.jsonl", {
                     **body, "ReceivedAt": item.get("ReceivedAt")})
                 return
             self._seen_events.add(eid)
         self.counters.events += 1
+        self._event_log.put(body)
         self.event_queue.put(body)
-        self._write_jsonl("events.jsonl", {**body,
-                                           "ReceivedAt": item.get("ReceivedAt")})
+        self._record.append("events.jsonl",
+                            {**body, "ReceivedAt": item.get("ReceivedAt")})
+        self._load.submit_event(body)
 
     def start(self) -> None:
         self._worker.start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._worker.join(timeout=5)
+        self._worker.join(timeout=10)
+        try:
+            self._load.stop()
+        except Exception:
+            pass
+        try:
+            self._omni.stop()
+        except Exception:
+            pass
+        try:
+            self.counters.dropped_display = self._omni.dropped_msgs
+        except Exception:
+            pass
+        try:
+            self._record.close()
+        except Exception:
+            pass
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                item = self.input_queue.get(timeout=0.2)
+                first = self.input_queue.get(timeout=0.2)
             except queue.Empty:
                 self._idle_tick()
                 continue
-            try:
-                if self.test == 1:
-                    self._handle_test1(item)
-                else:
-                    self._handle_test2_bundle(item)
-            except Exception:
-                self.counters.parse_errors += 1
+            batch = [first]
+            while len(batch) < self._BATCH_DRAIN:
+                try:
+                    batch.append(self.input_queue.get_nowait())
+                except queue.Empty:
+                    break
+            for item in batch:
+                try:
+                    if self.test == 1:
+                        self._handle_test1(item)
+                    else:
+                        self._handle_test2_bundle(item)
+                except Exception:
+                    self.counters.parse_errors += 1
+                finally:
+                    try:
+                        self.input_queue.task_done()
+                    except Exception:
+                        pass
 
     def _idle_tick(self) -> None:
         # 5.1-3 유휴 닫힘: 큐가 비었을 때만 수신시계 now로 tick (3절)
@@ -246,7 +339,8 @@ class ReceiverService:
             body = envelope.get("Body", {})
         # run-id 다르면 세기만 하고 처리·기록·적재하지 않는다 (4.4)
         headers = envelope.get("Headers", {}) or {}
-        run_id = headers.get("run-id") or headers.get("X-Run-Id") or body.get("RunId")
+        run_id = headers.get("run-id") or headers.get("X-Run-Id") or body.get(
+            "RunId")
         if run_id != self.run_id:
             self.counters.other_run += 1
             return
@@ -263,7 +357,6 @@ class ReceiverService:
                 arrival_ms = epoch_ms(item["ReceivedAt"])
         except Exception:
             arrival_ms = None
-        dup_before_late = (self._engine.duplicates, self._engine.late)
         try:
             res = self._engine.feed_envelope(envelope, arrival_ms)
         except Exception:
@@ -282,7 +375,7 @@ class ReceiverService:
         node = body.get("Node") or {}
         self._arrivals_n += 1
         if self._arrivals_n % self.arrivals_every == 1:
-            self._write_jsonl("arrivals.jsonl", {
+            self._record.append("arrivals.jsonl", {
                 "MessageId": body.get("MessageId"),
                 "EquipmentId": body.get("EquipmentId"),
                 "SignalId": node.get("SignalId"),
@@ -308,36 +401,58 @@ class ReceiverService:
         mid = body.get("MessageId")
         if mid in self._seen_bundles:
             self.counters.bundle_duplicates += 1
-            self._write_jsonl("bundles_dup.jsonl", {
+            self._record.append("bundles_dup.jsonl", {
                 "MessageId": mid, "RunId": body.get("RunId"),
-                "EquipmentId": body.get("EquipmentId"), "Seq": body.get("Seq"),
+                "EquipmentId": body.get("EquipmentId"),
+                "Seq": body.get("Seq"),
                 "PeriodStart": body.get("PeriodStart"),
                 "ReceivedAt": item.get("ReceivedAt")})
             return
         self._seen_bundles.add(mid)
         unit, seq = body.get("EquipmentId"), int(body.get("Seq", 0))
         if seq <= self._seq[unit]:
-            self.counters.seq_out_of_order += 1  # 저장·기록만, 불합격 아님 (9.2절)
+            self.counters.seq_out_of_order += 1  # 저장·기록만, 불합격 아님
         self._seq[unit] = max(self._seq[unit], seq)
         self.counters.bundles += 1
-        last_values = {s["SignalId"]: [s["Last"]["Value"], s["Last"]["SourceTimestamp"]]
+        last_values = {s["SignalId"]: [s["Last"]["Value"],
+                                       s["Last"]["SourceTimestamp"]]
                        for s in body.get("Signals", [])}
         self.latest[unit] = {"State": body.get("State"), "Last": last_values,
                              "Zone": body.get("ProcessZone", ""),
-                             "Prim": _prim_path(body.get("ProcessZone", ""), unit or "")}
-        # TODO(적재): Samples 전부 + Late 목록을 DB 벌크 큐로 (8절)
-        self._write_jsonl("bundles.jsonl", {
+                             "EquipmentType": body.get("EquipmentType", ""),
+                             "Prim": _prim_path(body.get("ProcessZone", ""),
+                                                unit or "")}
+        self._record.append("bundles.jsonl", {
             "RunId": body.get("RunId"), "EquipmentId": unit, "Seq": seq,
-            "PeriodStart": body.get("PeriodStart"), "PeriodEnd": body.get("PeriodEnd"),
-            "State": body.get("State"), "SampleCount": body.get("SampleCount"),
-            "LateCount": body.get("LateCount"), "ClosedBy": body.get("ClosedBy"),
+            "PeriodStart": body.get("PeriodStart"),
+            "PeriodEnd": body.get("PeriodEnd"),
+            "State": body.get("State"),
+            "SampleCount": body.get("SampleCount"),
+            "LateCount": body.get("LateCount"),
+            "ClosedBy": body.get("ClosedBy"),
             "LastValues": last_values, "BuiltAt": body.get("BuiltAt"),
             "ReceivedAt": item.get("ReceivedAt"),
             "ProcessedAt": _utc_now_iso()})
+        try:
+            from app.services.receiver2.reference.messages2 import epoch_ms
+            recv = epoch_ms(item.get("ReceivedAt")) if item.get(
+                "ReceivedAt") else 0
+        except Exception:
+            recv = 0
+        self._load.submit_test2_body(body, recv)
 
-    def snapshot(self) -> dict:
+    def snapshot(self, equipment: str | None = None,
+                 limit: int = 700) -> dict:
         """Omniverse 앱 1초 스냅샷용 (7절)."""
-        return dict(self.latest)
+        with self._lock:
+            if equipment:
+                one = self.latest.get(equipment)
+                return {equipment: one} if one else {}
+            items = list(self.latest.items())[:max(int(limit or 700), 1)]
+            return {k: v for k, v in items}
+
+    def events_since(self, since: int = 0, limit: int = 200) -> tuple:
+        return self._event_log.since(since, limit)
 
     def drain_events(self, max_items: int = 1000) -> list:
         out = []
@@ -353,18 +468,28 @@ class ReceiverService:
         if self.test == 1 and self._engine is not None:
             try:
                 from app.services.receiver2.reference.messages2 import epoch_ms
-                now = epoch_ms(now_iso) if now_iso else epoch_ms(_utc_now_iso())
+                now = epoch_ms(now_iso) if now_iso else epoch_ms(
+                    _utc_now_iso())
                 self._engine.finish(now)
             except Exception:
                 pass
         self.flush_counts()
+        try:
+            self._load.flush()
+        except Exception:
+            pass
+        try:
+            self._record.flush()
+        except Exception:
+            pass
 
     def flush_counts(self) -> None:
         for sec in sorted(self._sec_buckets):
             b = self._sec_buckets[sec]
-            self._write_jsonl("counts.jsonl", {
+            self._record.append("counts.jsonl", {
                 "Time": sec + "Z" if not sec.endswith("Z") else sec,
-                "Received": {k: b.get(k, 0) for k in ("Kafka", "MQTT", "REST")},
+                "Received": {k: b.get(k, 0) for k in ("Kafka", "MQTT",
+                                                      "REST")},
                 "Duplicates": 0, "Late": 0, "ParseErrors": 0, "OtherRun": 0,
                 "BundleDuplicates": 0, "EventDuplicates": 0,
                 "QueueLength": self._sec_queue.get(sec, 0),
@@ -378,8 +503,8 @@ class ReceiverService:
             f.write(json.dumps(obj, ensure_ascii=False, indent=2))
 
     def _write_jsonl(self, name: str, obj: dict) -> None:
-        with open(self.run_dir / name, "a", encoding="utf-8") as f:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        # 구 경로 호환: 기록 스레드로 위임 (동기 쓰기 없음)
+        self._record.append(name, obj)
 
 
 def _utc_now_iso() -> str:

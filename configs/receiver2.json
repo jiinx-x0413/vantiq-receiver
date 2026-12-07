@@ -9,6 +9,8 @@
   "display_period_ms": 1000,
   "db_bulk_rows": 50000,
   "db_bulk_interval_s": 1,
+  "record_batch": 1000,
+  "record_flush_s": 0.2,
   "end_drain_quiet_s": 5,
   "plan_hash": "40239f17ee1f193ae4abdc8d1af0c2e310666c50ea40dc6cc0a6af77e5a30496"
 }

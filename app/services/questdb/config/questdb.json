@@ -1,0 +1,6 @@
+{
+  "comment": "QuestDB 적재 설정. QUESTDB_URL 환경변수가 있으면 그 값을 우선 사용하고, 비어 있으면 이 파일의 url을 쓴다. 둘 다 비어 있으면 적재 스킵 (fail-open). 비밀값 없음.",
+  "url": "",
+  "request_timeout_seconds": 5.0,
+  "bulk_rows": 50000
+}

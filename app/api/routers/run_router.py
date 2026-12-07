@@ -70,9 +70,38 @@ def run_status():
 
 
 @router.get("/latest")
-def run_latest(limit: int = 100):
-    """Omniverse 앱 1초 스냅샷용 최신값표 (7절)."""
-    return get_composition().latest(limit=limit)
+def run_latest(limit: int = 700, equipment: str = ""):
+    """Omniverse 앱 1초 스냅샷용 최신값표 (7절).
+
+    Kit 신규모듈은 1초마다 폴링한다. equipment 지정 시 해당 설비의
+    실시간 상세(선택 설비 상세 폴링, 기존 viewer와 같은 구조)에 쓴다.
+    """
+    comp = get_composition()
+    if comp.receiver is None:
+        return {"latest": {}}
+    try:
+        snap = comp.receiver.snapshot(
+            equipment=equipment or None, limit=limit)
+    except TypeError:
+        snap = comp.receiver.snapshot()
+    return {"latest": snap}
+
+
+@router.get("/events")
+def run_events(since: int = 0, limit: int = 200):
+    """Omniverse 앱 즉시 이벤트 pull 평면 (7절).
+
+    Kit 확장은 since(마지막 _seq)를 들고 폴링한다. push(POST)와 달리
+    유실·순서역전 없이 따라잡기가 된다.
+    """
+    comp = get_composition()
+    if comp.receiver is None:
+        return {"events": [], "latest_seq": 0}
+    try:
+        items, latest = comp.receiver.events_since(since, limit)
+    except Exception:
+        return {"events": [], "latest_seq": 0}
+    return {"events": items, "latest_seq": latest}
 
 
 @router.get("/stats")
