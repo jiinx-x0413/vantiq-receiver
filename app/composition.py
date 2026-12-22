@@ -20,6 +20,78 @@ SUMMARY_INTERVAL_S = 5.0
 _composition: Optional["ReceiverComposition"] = None
 
 
+def db_enabled() -> bool:
+    """DATABASE_ENABLED 게이트 (기본 꺼짐 = passthrough 전용)."""
+    return str(os.getenv("DATABASE_ENABLED", "") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+class _DbSink:
+    """Forwarder hook -> LoadManager (fail-open, 스풀 뒤에서 호출됨)."""
+
+    def __init__(self, load_manager, record_writer=None) -> None:
+        self._lm = load_manager
+        self._writer = record_writer
+
+    def on_signal(self, msg: dict, body=None) -> None:
+        try:
+            import time as _time
+
+            from app.services.receiver2.load_manager import _epoch_ms
+
+            zone = ""
+            try:
+                zone = str((body or {}).get("ProcessZone") or "")
+            except Exception:
+                zone = ""
+            row = {
+                "ts": _epoch_ms(msg.get("event_time", "")),
+                "equipment": msg.get("equipment_id", ""),
+                "zone": zone,
+                "signal": msg.get("signal_id", ""),
+                "value": msg.get("value"),
+                "late": 0,
+                "received": int(_time.time() * 1000),
+                "etype": msg.get("equipment_type", ""),
+                "unit": msg.get("unit", ""),
+                "message_id": msg.get("message_id", ""),
+            }
+            self._lm._backend.write([row], [], [])
+            self._lm._pending_rows += 1
+        except Exception:
+            pass
+
+    def on_report(self, body) -> None:
+        try:
+            import time as _time
+
+            self._lm.submit_test2_body(
+                body, received_ms=int(_time.time() * 1000))
+        except Exception:
+            pass
+
+    def on_event(self, body) -> None:
+        try:
+            self._lm.submit_event(body)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            self._lm.flush()
+        except Exception:
+            pass
+        try:
+            self._lm.stop()
+        except Exception:
+            pass
+        try:
+            if self._writer is not None:
+                self._writer.close()
+        except Exception:
+            pass
+
+
 class ReceiverComposition:
     def __init__(self, results_dir: str = "./results") -> None:
         from app.services.receiver2.control import RunControl
@@ -29,6 +101,7 @@ class ReceiverComposition:
         self.spool = None
         self.gateway_ingress = None
         self.lanes = None  # LaneManager (시험별 broker lane)
+        self.db_sink = None
         self._started = False
 
     async def startup(self) -> None:
@@ -156,6 +229,10 @@ class ReceiverComposition:
         except Exception:
             pass
         try:
+            self._close_db_sink()
+        except Exception:
+            pass
+        try:
             if self.forwarder is not None:
                 self.forwarder.stop()
         except Exception:
@@ -178,6 +255,45 @@ class ReceiverComposition:
             except Exception:
                 log.warning("summary failed", exc_info=True)
 
+    # -- DB 싱크 (DATABASE_ENABLED 게이트; 꺼지면 passthrough 전용) ----------
+    def _open_db_sink(self, run_id: str, test: int) -> None:
+        self._close_db_sink()
+        if not db_enabled() or self.forwarder is None:
+            return
+        try:
+            from app.services.receiver2.load_manager import LoadManager
+            from app.services.receiver2.record_writer import RecordWriter
+
+            run_dir = Path("./results") / (run_id or "norun")
+            writer = RecordWriter(run_dir)
+            writer.start()
+            lm = LoadManager(record_writer=writer, run_id=run_id,
+                             test=int(test))
+            lm.start()
+            self.db_sink = _DbSink(lm, writer)
+            self.forwarder.db_sink = self.db_sink
+            log.info("db sink open (backend=%s, run=%s)",
+                     lm.backend_name, run_id)
+        except Exception as exc:
+            log.warning("db sink disabled (fail-open): %s", exc)
+            self.db_sink = None
+            if self.forwarder is not None:
+                self.forwarder.db_sink = None
+
+    def _close_db_sink(self) -> None:
+        sink, self.db_sink = self.db_sink, None
+        if self.forwarder is not None:
+            self.forwarder.db_sink = None
+        if sink is not None:
+            try:
+                sink.stop()
+            except Exception:
+                pass
+
+    def close_run(self) -> None:
+        """run 종료: DB 싱크 flush/stop (forwarding은 계속)."""
+        self._close_db_sink()
+
     # -- run 제어에서 호출 -------------------------------------------------
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
         from app.services.receiver2.broker_lanes import LaneManager
@@ -188,6 +304,7 @@ class ReceiverComposition:
         except Exception:
             pass
         self.lanes = None
+        self._open_db_sink(run_id, int(test))
         try:
             self.lanes = LaneManager(self.forwarder)
             self.lanes.start(int(test))
@@ -235,6 +352,8 @@ class ReceiverComposition:
         totals = self.forwarder.stats() if self.forwarder else {}
         return {"run": self.control.run_id,
                 "test": self.lanes.test if self.lanes else None,
+                "db_enabled": db_enabled(),
+                "db_sink": self.db_sink is not None,
                 "totals": totals}
 
 

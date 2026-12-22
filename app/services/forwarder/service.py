@@ -47,7 +47,8 @@ class ForwardService:
                  token: str = "", batch: int = 500,
                  event_batch: int = 100, interval_s: float = 0.05,
                  retry_base_s: float = 0.2,
-                 retry_max_s: float = 5.0) -> None:
+                 retry_max_s: float = 5.0,
+                 db_sink: Any = None) -> None:
         self._spool = spool
         self._poster = poster or _httpx_poster
         self._ingest_url = str(ingest_url or "")
@@ -59,6 +60,10 @@ class ForwardService:
         self._retry_base_s = max(float(retry_base_s or 0.2), 0.01)
         self._retry_max_s = max(float(retry_max_s or 5.0),
                                 self._retry_base_s)
+        # Optional DB bulk sink (DATABASE_ENABLED). Hooks fire AFTER
+        # the spool commit and are fully fail-open: DB trouble can
+        # never block or lose forwarding.
+        self.db_sink = db_sink
         self._seq_lock = threading.Lock()
         self._seq: dict = {}
         self._latest: dict = {}
@@ -103,6 +108,15 @@ class ForwardService:
             pass
 
     # -- submit side (lanes / REST) ---------------------------------------
+    def _sink_call(self, hook: str, *args) -> None:
+        sink = self.db_sink
+        if sink is None:
+            return
+        try:
+            getattr(sink, hook)(*args)
+        except Exception:
+            pass
+
     def submit_signal(self, body, headers=None, protocol: str = "") -> bool:
         msg = signal_to_message(body, headers, protocol, self._next_seq)
         if msg is None:
@@ -110,7 +124,10 @@ class ForwardService:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable signal body")
             return True  # consumed deliberately (counted), never wedges lane
-        return self._enqueue("telemetry", [msg], count_event=False)
+        ok = self._enqueue("telemetry", [msg], count_event=False)
+        if ok:
+            self._sink_call("on_signal", msg, body)
+        return ok
 
     def submit_reading(self, reading) -> bool:
         msg = reading_to_message(reading, self._next_seq)
@@ -118,7 +135,10 @@ class ForwardService:
             with self._counter_lock:
                 self.dlq += 1
             return True
-        return self._enqueue("telemetry", [msg], count_event=False)
+        ok = self._enqueue("telemetry", [msg], count_event=False)
+        if ok:
+            self._sink_call("on_signal", msg, None)
+        return ok
 
     def submit_report(self, body, headers=None, protocol: str = "") -> bool:
         messages = report_to_messages(body, self._next_seq)
@@ -127,7 +147,10 @@ class ForwardService:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable report body")
             return True
-        return self._enqueue("telemetry", messages, count_event=False)
+        ok = self._enqueue("telemetry", messages, count_event=False)
+        if ok:
+            self._sink_call("on_report", body)
+        return ok
 
     def submit_event(self, body) -> bool:
         envelope = event_to_envelope(body)
@@ -142,7 +165,10 @@ class ForwardService:
                 dict(envelope, _seq=self._event_seq))
             if len(self._recent_events) > 2000:
                 del self._recent_events[:1000]
-        return self._enqueue("event", [envelope], count_event=True)
+        ok = self._enqueue("event", [envelope], count_event=True)
+        if ok:
+            self._sink_call("on_event", body)
+        return ok
 
     def _enqueue(self, kind: str, payloads: list, *,
                  count_event: bool) -> bool:

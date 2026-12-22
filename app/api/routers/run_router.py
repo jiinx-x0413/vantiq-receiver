@@ -88,6 +88,10 @@ def run_end(body: dict):
         comp.stop_lanes()
     except Exception:
         pass
+    try:
+        comp.close_run()  # DB 싱크 flush/stop (활성 시에만; fail-open)
+    except Exception:
+        pass
     totals = {}
     fwd = _forwarder()
     if fwd is not None:
