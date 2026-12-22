@@ -27,6 +27,14 @@ from .spool import Spool
 log = logging.getLogger("receiver.forwarder")
 
 
+def _iso_ms(ms: int) -> str:
+    import datetime
+
+    dt = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    dt = dt + datetime.timedelta(milliseconds=int(ms))
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _utc_now_iso() -> str:
     import datetime
 
@@ -48,7 +56,9 @@ class ForwardService:
                  event_batch: int = 100, interval_s: float = 0.05,
                  retry_base_s: float = 0.2,
                  retry_max_s: float = 5.0,
-                 db_sink: Any = None) -> None:
+                 db_sink: Any = None,
+                 log_sink: Any = None,
+                 arrivals_every: int = 100) -> None:
         self._spool = spool
         self._poster = poster or _httpx_poster
         self._ingest_url = str(ingest_url or "")
@@ -64,6 +74,20 @@ class ForwardService:
         # the spool commit and are fully fail-open: DB trouble can
         # never block or lose forwarding.
         self.db_sink = db_sink
+        # Optional record sink (arrivals/counts/events/errors JSONL).
+        # Purely additive accounting; None = no recording.
+        self.log_sink = log_sink
+        self._arrivals_every = max(int(arrivals_every or 100), 1)
+        self._arrival_seen = 0
+        self._proto_counts: dict = {}
+        self._duplicates = 0
+        self._seq_ooo = 0
+        self._event_duplicates = 0
+        self._seen_msg_ids: dict = {}
+        self._seen_event_ids: dict = {}
+        self._last_source_ts: dict = {}
+        self._last_arrival_ms: dict = {}
+        self._max_gap_window: dict = {}
         self._seq_lock = threading.Lock()
         self._seq: dict = {}
         self._latest: dict = {}
@@ -107,6 +131,97 @@ class ForwardService:
         except Exception:
             pass
 
+    # -- record tracking (additive accounting, never blocks) --------------)
+
+    @staticmethod
+    def _proto_name(protocol: str) -> str:
+        p = str(protocol or "").upper()
+        if p.startswith("K"):
+            return "Kafka"
+        if p.startswith("M"):
+            return "MQTT"
+        return "REST"
+
+    def _track_message(self, msg: dict, protocol: str, *,
+                       count_received: bool = True) -> None:
+        try:
+            with self._counter_lock:
+                if count_received:
+                    name = self._proto_name(protocol)
+                    self._proto_counts[name] = (
+                        self._proto_counts.get(name, 0) + 1)
+                mid = str(msg.get("message_id") or "")
+                if mid:
+                    if mid in self._seen_msg_ids:
+                        self._duplicates += 1
+                    else:
+                        self._seen_msg_ids[mid] = True
+                        if len(self._seen_msg_ids) > 200_000:
+                            self._seen_msg_ids.pop(
+                                next(iter(self._seen_msg_ids)))
+                key = (str(msg.get("equipment_id") or ""),
+                       str(msg.get("signal_id") or ""))
+                ts = str(msg.get("event_time") or "")
+                prev_ts = self._last_source_ts.get(key)
+                if prev_ts is not None and ts and ts < prev_ts:
+                    self._seq_ooo += 1
+                elif ts:
+                    self._last_source_ts[key] = ts
+                equip = key[0]
+                now_ms = int(time.monotonic() * 1000)
+                prev_arr = self._last_arrival_ms.get(equip)
+                if prev_arr is not None and now_ms > prev_arr:
+                    gap = now_ms - prev_arr
+                    if gap > self._max_gap_window.get(equip, 0):
+                        self._max_gap_window[equip] = gap
+                self._last_arrival_ms[equip] = now_ms
+        except Exception:
+            pass
+
+    def _record_arrival(self, rec: dict) -> None:
+        sink = self.log_sink
+        if sink is None:
+            return
+        try:
+            self._arrival_seen += 1
+            if (self._arrival_seen - 1) % self._arrivals_every != 0:
+                return
+            sink.on_arrival(rec)
+        except Exception:
+            pass
+
+    def snapshot_counters(self) -> dict:
+        with self._counter_lock:
+            return {
+                "received_by_protocol": {
+                    "Kafka": int(self._proto_counts.get("Kafka", 0)),
+                    "MQTT": int(self._proto_counts.get("MQTT", 0)),
+                    "REST": int(self._proto_counts.get("REST", 0)),
+                },
+                "duplicates": int(self._duplicates),
+                "seq_ooo": int(self._seq_ooo),
+                "event_duplicates": int(self._event_duplicates),
+                "dlq": int(self.dlq),
+                "sent_telemetry": int(self.sent_telemetry),
+                "sent_events": int(self.sent_events),
+                "retries": int(self.retries),
+            }
+
+    def drain_max_gap(self) -> dict:
+        with self._counter_lock:
+            out = dict(self._max_gap_window)
+            self._max_gap_window = {}
+            return out
+
+    def _log_error(self, kind: str, body, reason: str = "unmappable") -> None:
+        sink = self.log_sink
+        if sink is None:
+            return
+        try:
+            sink.on_error(kind, body, reason)
+        except Exception:
+            pass
+
     # -- submit side (lanes / REST) ---------------------------------------
     def _sink_call(self, hook: str, *args) -> None:
         sink = self.db_sink
@@ -117,13 +232,27 @@ class ForwardService:
         except Exception:
             pass
 
-    def submit_signal(self, body, headers=None, protocol: str = "") -> bool:
+    def submit_signal(self, body, headers=None, protocol: str = "",
+                      sent_at_ms=None) -> bool:
         msg = signal_to_message(body, headers, protocol, self._next_seq)
         if msg is None:
             with self._counter_lock:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable signal body")
+            self._log_error("signal", body)
             return True  # consumed deliberately (counted), never wedges lane
+        self._track_message(msg, protocol)
+        self._record_arrival({
+            "MessageId": str((body or {}).get("MessageId") or
+                             msg.get("message_id") or ""),
+            "EquipmentId": msg.get("equipment_id", ""),
+            "SignalId": msg.get("signal_id", ""),
+            "SourceTimestamp": msg.get("event_time", ""),
+            "ArrivedAt": _utc_now_iso(),
+            "Protocol": self._proto_name(protocol),
+            "SentAt": (_iso_ms(int(sent_at_ms))
+                       if sent_at_ms else None),
+        })
         ok = self._enqueue("telemetry", [msg], count_event=False)
         if ok:
             self._sink_call("on_signal", msg, body)
@@ -134,30 +263,86 @@ class ForwardService:
         if msg is None:
             with self._counter_lock:
                 self.dlq += 1
+            self._log_error("reading", reading)
             return True
+        protocol = str(getattr(reading, "protocol", "") or "REST")
+        self._track_message(msg, protocol)
+        self._record_arrival({
+            "MessageId": msg.get("message_id", ""),
+            "EquipmentId": msg.get("equipment_id", ""),
+            "SignalId": msg.get("signal_id", ""),
+            "SourceTimestamp": msg.get("event_time", ""),
+            "ArrivedAt": _utc_now_iso(),
+            "Protocol": self._proto_name(protocol),
+            "SentAt": None,
+        })
         ok = self._enqueue("telemetry", [msg], count_event=False)
         if ok:
             self._sink_call("on_signal", msg, None)
         return ok
 
-    def submit_report(self, body, headers=None, protocol: str = "") -> bool:
+    def submit_report(self, body, headers=None, protocol: str = "",
+                      sent_at_ms=None) -> bool:
         messages = report_to_messages(body, self._next_seq)
         if messages is None:
             with self._counter_lock:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable report body")
+            self._log_error("report", body)
             return True
+        # Received counts per report (PC5 parity); per-sample dedup/ooo
+        # tracking still runs per expanded message.
+        self._track_message(
+            {"equipment_id": str(body.get("EquipmentId") or ""),
+             "signal_id": "", "event_time": "", "message_id": ""},
+            protocol)
+        for msg in messages:
+            self._track_message(msg, protocol, count_received=False)
+        self._record_arrival({
+            "MessageId": str(body.get("MessageId") or ""),
+            "EquipmentId": str(body.get("EquipmentId") or ""),
+            "SignalId": None,
+            "SourceTimestamp": str(body.get("PeriodStart") or ""),
+            "ArrivedAt": _utc_now_iso(),
+            "Protocol": self._proto_name(protocol),
+            "SentAt": (_iso_ms(int(sent_at_ms)) if sent_at_ms else None),
+        })
         ok = self._enqueue("telemetry", messages, count_event=False)
         if ok:
             self._sink_call("on_report", body)
         return ok
 
     def submit_event(self, body) -> bool:
+        eid = ""
+        try:
+            eid = str((body or {}).get("EventId") or "")
+        except Exception:
+            eid = ""
+        if eid:
+            with self._counter_lock:
+                if eid in self._seen_event_ids:
+                    self._event_duplicates += 1
+                    dup = True
+                else:
+                    self._seen_event_ids[eid] = True
+                    if len(self._seen_event_ids) > 200_000:
+                        self._seen_event_ids.pop(
+                            next(iter(self._seen_event_ids)))
+                    dup = False
+            if dup:
+                sink = self.log_sink
+                if sink is not None:
+                    try:
+                        sink.on_event_dup(body)
+                    except Exception:
+                        pass
+                return True  # consumed + counted; sim dedups regardless
         envelope = event_to_envelope(body)
         if envelope is None:
             with self._counter_lock:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable event body")
+            self._log_error("event", body)
             return True
         with self._recent_lock:
             self._event_seq += 1
@@ -168,6 +353,11 @@ class ForwardService:
         ok = self._enqueue("event", [envelope], count_event=True)
         if ok:
             self._sink_call("on_event", body)
+            if self.log_sink is not None:
+                try:
+                    self.log_sink.on_event(body)
+                except Exception:
+                    pass
         return ok
 
     def _enqueue(self, kind: str, payloads: list, *,

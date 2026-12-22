@@ -228,11 +228,14 @@ class KafkaLane:
             if body is None:
                 return False
             self.received += 1
+            _ts = getattr(rec, "timestamp", None)
+            _sent_ms = _ts[1] if isinstance(_ts, tuple) else _ts
             return bool(self._cb({"transport": "kafka", "topic": topic,
                                   "key": key, "headers": headers,
                                   "body": body,
                                   "partition": getattr(rec, "partition"),
-                                  "offset": getattr(rec, "offset")}))
+                                  "offset": getattr(rec, "offset"),
+                                  "sent_at_ms": _sent_ms}))
         except Exception:
             self.errors += 1
             return False
@@ -340,11 +343,16 @@ class KafkaLane:
             if isinstance(topic, (bytes, bytearray)):
                 topic = topic.decode("utf-8", "ignore")
             self.received += 1
+            try:
+                _sent_ms = m.timestamp()[1]
+            except Exception:
+                _sent_ms = None
             return bool(self._cb({"transport": "kafka", "topic": topic,
                                   "key": key, "headers": headers,
                                   "body": body,
                                   "partition": m.partition(),
-                                  "offset": m.offset()}))
+                                  "offset": m.offset(),
+                                  "sent_at_ms": _sent_ms}))
         except Exception:
             self.errors += 1
             return False
@@ -506,7 +514,9 @@ class LaneManager:
                     "run-id" not in headers and "X-Run-Id" not in headers):
                 headers["run-id"] = body["RunId"]
             transport = str(rec.get("transport", "kafka")).upper()
-            ok = self._fwd.submit_signal(body, headers, transport)
+            ok = self._fwd.submit_signal(
+                body, headers, transport,
+                sent_at_ms=rec.get("sent_at_ms"))
             self._touch()
             return bool(ok)
         except Exception:
@@ -524,7 +534,9 @@ class LaneManager:
                 ok = self._fwd.submit_event(body)
             else:
                 transport = str(rec.get("transport", "kafka")).upper()
-                ok = self._fwd.submit_report(body, headers, transport)
+                ok = self._fwd.submit_report(
+                    body, headers, transport,
+                    sent_at_ms=rec.get("sent_at_ms"))
             self._touch()
             return bool(ok)
         except Exception:

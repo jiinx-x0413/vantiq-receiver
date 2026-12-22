@@ -102,6 +102,7 @@ class ReceiverComposition:
         self.gateway_ingress = None
         self.lanes = None  # LaneManager (시험별 broker lane)
         self.db_sink = None
+        self.log_sink = None
         self._started = False
 
     async def startup(self) -> None:
@@ -137,13 +138,20 @@ class ReceiverComposition:
                       or "http://127.0.0.1:3000/api/ingest")
         events_url = (os.getenv("PRODUCT_EVENTS_URL", "")
                       or ingest_url.replace("/api/ingest", "/api/events"))
+        try:
+            arrivals_every = int(
+                os.getenv("RECEIVER_ARRIVALS_EVERY", "100") or 100)
+        except Exception:
+            arrivals_every = 100
         self.forwarder = ForwardService(
             self.spool,
             ingest_url=ingest_url,
             events_url=events_url,
             token=os.getenv("ISAACSIM_API_TOKEN", ""),
+            arrivals_every=arrivals_every,
         )
         self.forwarder.start()
+        self._open_log_sink(None)  # nostart: 기록은 회차 전부터
 
         from app.services.gateway_ingest.ingress_service import (
             GatewayIngressService,
@@ -233,6 +241,10 @@ class ReceiverComposition:
         except Exception:
             pass
         try:
+            self._close_log_sink()
+        except Exception:
+            pass
+        try:
             if self.forwarder is not None:
                 self.forwarder.stop()
         except Exception:
@@ -254,6 +266,44 @@ class ReceiverComposition:
                     log.info("forwarder stats: %s", self.forwarder.stats())
             except Exception:
                 log.warning("summary failed", exc_info=True)
+
+    # -- 기록 싱크 (arrivals/counts/events/errors; RECEIVER_LOG_ENABLED) -----
+    def _open_log_sink(self, run_id: str | None) -> None:
+        self._close_log_sink()
+        if self.forwarder is None:
+            return
+        if str(os.getenv("RECEIVER_LOG_ENABLED", "1") or "").strip().lower() in (
+                "0", "false", "no", "off"):
+            return
+        try:
+            from app.services.forwarder.log_sink import ReceiverLogSink
+
+            try:
+                interval_s = float(
+                    os.getenv("RECEIVER_COUNTS_INTERVAL_S", "1.0") or 1.0)
+            except Exception:
+                interval_s = 1.0
+            run_dir = Path("./results") / (run_id or "nostart")
+            sink = ReceiverLogSink(run_dir, self.forwarder, self.spool,
+                                   interval_s=interval_s)
+            sink.start()
+            self.log_sink = sink
+            self.forwarder.log_sink = sink
+        except Exception as exc:
+            log.warning("log sink disabled (fail-open): %s", exc)
+            self.log_sink = None
+            if self.forwarder is not None:
+                self.forwarder.log_sink = None
+
+    def _close_log_sink(self) -> None:
+        sink, self.log_sink = self.log_sink, None
+        if self.forwarder is not None:
+            self.forwarder.log_sink = None
+        if sink is not None:
+            try:
+                sink.stop()
+            except Exception:
+                pass
 
     # -- DB 싱크 (DATABASE_ENABLED 게이트; 꺼지면 passthrough 전용) ----------
     def _open_db_sink(self, run_id: str, test: int) -> None:
@@ -291,8 +341,9 @@ class ReceiverComposition:
                 pass
 
     def close_run(self) -> None:
-        """run 종료: DB 싱크 flush/stop (forwarding은 계속)."""
+        """run 종료: DB 싱크 flush/stop + 기록을 nostart로 복귀."""
         self._close_db_sink()
+        self._open_log_sink(None)
 
     # -- run 제어에서 호출 -------------------------------------------------
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
@@ -304,6 +355,7 @@ class ReceiverComposition:
         except Exception:
             pass
         self.lanes = None
+        self._open_log_sink(run_id)
         self._open_db_sink(run_id, int(test))
         try:
             self.lanes = LaneManager(self.forwarder)
