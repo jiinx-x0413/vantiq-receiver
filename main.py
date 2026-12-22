@@ -63,16 +63,10 @@ def test_console():
 
 async def _gateway_submit(raw) -> None:
     comp = get_composition()
-    # 알림 없이 켜진 경우: nostart-<시각>에 arrivals/counts만 (11.1절 현장점검용)
-    if comp.receiver is None:
-        try:
-            import datetime as _dt
-            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            comp.open_run(f"nostart-{stamp}", 1, {"RunId": f"nostart-{stamp}", "Test": 1})
-        except Exception:
-            pass
+    fwd = comp.forwarder
     # 4.4절 fast-path: opcua_json 신호 원형이면 정규화를 거치지 않고
-    # Headers+Body 그대로 시험1 엔진으로 넣는다 (헤더 유실 방지).
+    # Headers+Body 그대로 forwarder에 제출한다 (헤더 유실 방지).
+    # 중계 전용: 판정 없음, 스풀 durable 기록까지 블로킹 제출.
     try:
         doc = getattr(raw, "decoded", None)
         if isinstance(doc, dict) and "Body" not in doc and "EquipmentId" in doc and "Node" in doc:
@@ -80,54 +74,50 @@ async def _gateway_submit(raw) -> None:
             headers = dict(getattr(raw, "headers", None) or {})
             if body.get("RunId") and "run-id" not in headers and "X-Run-Id" not in headers:
                 headers["run-id"] = body["RunId"]
-            if comp.receiver is not None:
-                import datetime as _dt
-                ts = getattr(raw, "received_at_ms", 0) or 0
-                try:
-                    iso = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
-                           + _dt.timedelta(milliseconds=int(ts))).isoformat(
-                        timespec="milliseconds").replace("+00:00", "Z")
-                except Exception:
-                    iso = None
-                comp.receiver.ingest_envelope(
-                    {"Headers": headers, "Body": body},
-                    protocol=str(getattr(raw, "protocol", "REST") or "REST").upper(),
-                    received_at=iso,
-                )
+            if fwd is not None:
+                import asyncio as _asyncio
+
+                protocol = str(getattr(raw, "protocol", "REST") or "REST").upper()
+                ok = await _asyncio.to_thread(
+                    fwd.submit_signal, body, headers, protocol)
+                if not ok:
+                    raise GatewayInactive("forwarder inactive")
                 return
         elif isinstance(doc, dict) and isinstance(doc.get("Body"), dict):
-            if comp.receiver is not None:
-                comp.receiver.ingest_envelope(
-                    {"Headers": dict(getattr(raw, "headers", None) or {}),
-                     "Body": doc["Body"]},
-                    protocol=str(getattr(raw, "protocol", "REST") or "REST").upper(),
-                )
+            if fwd is not None:
+                import asyncio as _asyncio
+
+                protocol = str(getattr(raw, "protocol", "REST") or "REST").upper()
+                ok = await _asyncio.to_thread(
+                    fwd.submit_signal, doc["Body"],
+                    dict(getattr(raw, "headers", None) or {}), protocol)
+                if not ok:
+                    raise GatewayInactive("forwarder inactive")
                 return
+    except GatewayInactive:
+        raise
     except Exception:
         pass
     ingress = comp.gateway_ingress
     if ingress is not None:
         await ingress.submit(raw)
         return
-    vantiq = comp.vantiq_ingress
-    if vantiq is not None:
-        await vantiq.submit_telemetry(raw)
-        return
-    raise GatewayInactive("receiver ingest inactive (no run open)")
+    raise GatewayInactive("receiver ingest inactive (forwarder down)")
 
 
 async def _report_submit(item) -> None:
-    """시험2 묶음 REST (:8081) → 수신 프로그램 ① (6.1절)."""
+    """시험2 묶음 REST (:8081) → forwarder 제출 (표본 펼쳐 전송)."""
     comp = get_composition()
-    if comp.receiver is None:
-        raise GatewayInactive("report lane inactive (no run open)")
+    if comp.forwarder is None:
+        raise GatewayInactive("report lane inactive (forwarder down)")
     body = item.get("body", {}) if isinstance(item, dict) else {}
     headers = item.get("headers", {}) if isinstance(item, dict) else {}
-    import datetime as _dt
-    now = _dt.datetime.now(_dt.timezone.utc)
-    iso = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
-    comp.receiver.ingest_report(body, dict(headers or {}),
-                               protocol="REST", received_at=iso)
+    import asyncio as _asyncio
+
+    ok = await _asyncio.to_thread(
+        comp.forwarder.submit_report, body, dict(headers or {}), "REST")
+    if not ok:
+        raise GatewayInactive("forwarder inactive")
 
 
 app.mount("/", build_gateway_app(_gateway_submit,

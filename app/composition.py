@@ -1,18 +1,13 @@
-"""5번 수신 프로그램 composition root (2차 시험).
+"""Composition root — 무판정 중계 전용 배선.
 
-구 relay의 합성 데이터 생성·product 전송 펌프를 제거하고,
-수신 경로(gateway_ingest Kafka/MQTT/REST: 시험1은 1번, 시험2는 3번 브로커로 절체)와
-receiver2 서비스(시험1 묶기·판단 / 시험2 ①② 해석) + 영속 계층
-(postgres/cassandra 중 DATABASE 선택)만 엮는다.
-
-- .env는 경로·비밀·포트만, 수치는 configs/receiver2.json (config-driven 유지)
-- 서비스 객체가 비즈니스 로직을 구현한다 (composition은 배선만)
+Wires only: RunControl (시험 제어), ForwardService (스풀+sim 전송),
+broker lanes (시험별 Kafka/MQTT), gateway ingress fallback
+(비opcua 형상 정규화 → forwarder). 판정·DB적재·기록은 없다.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from pathlib import Path
@@ -20,7 +15,6 @@ from typing import Any, Optional
 
 log = logging.getLogger("receiver.composition")
 
-# relay의 logging.summary_interval_s와 같은 역할. 5초마다 요약 박스 1줄.
 SUMMARY_INTERVAL_S = 5.0
 
 _composition: Optional["ReceiverComposition"] = None
@@ -31,10 +25,10 @@ class ReceiverComposition:
         from app.services.receiver2.control import RunControl
 
         self.control = RunControl(results_dir=results_dir)
-        self.receiver = None  # run start 시 (run_id, test)로 생성
+        self.forwarder = None  # startup 시 생성
+        self.spool = None
         self.gateway_ingress = None
-        self.vantiq_ingress = None
-        self.lanes = None  # LaneManager (시험별 broker lane, broker_lanes)
+        self.lanes = None  # LaneManager (시험별 broker lane)
         self._started = False
 
     async def startup(self) -> None:
@@ -52,9 +46,31 @@ class ReceiverComposition:
                 self.control.plan_hash = str(conf["plan_hash"])
         except Exception:
             pass
-        # 수신 lane을 연다. Kafka/MQTT 어댑터는 broker가 있을 때 붙는다.
-        # REST는 마운트된 gateway 라우터로 즉시 받는다 (즉시 2xx).
-        import time as _time
+
+        from app.services.forwarder.service import ForwardService
+        from app.services.forwarder.spool import Spool
+
+        spool_path = os.getenv("RECEIVER_SPOOL_PATH",
+                               str(Path("./results") / "spool.db"))
+        Path(spool_path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            max_rows = int(os.getenv("RECEIVER_SPOOL_MAX_ROWS",
+                                     "500000") or 500000)
+        except Exception:
+            max_rows = 500_000
+        self.spool = Spool(spool_path, max_rows=max_rows)
+        ingest_url = (os.getenv("PRODUCT_INGEST_URL", "")
+                      or os.getenv("OMNIVERSE_INGEST_URL", "")
+                      or "http://127.0.0.1:3000/api/ingest")
+        events_url = (os.getenv("PRODUCT_EVENTS_URL", "")
+                      or ingest_url.replace("/api/ingest", "/api/events"))
+        self.forwarder = ForwardService(
+            self.spool,
+            ingest_url=ingest_url,
+            events_url=events_url,
+            token=os.getenv("ISAACSIM_API_TOKEN", ""),
+        )
+        self.forwarder.start()
 
         from app.services.gateway_ingest.ingress_service import (
             GatewayIngressService,
@@ -62,22 +78,21 @@ class ReceiverComposition:
 
         ingress = GatewayIngressService(
             publish=self._forward_point,
-            epoch_base=int(_time.time() * 1000),
+            epoch_base=int(__import__("time").time() * 1000),
         )
         await ingress.start()
         self.gateway_ingress = ingress
         self._summary_task = asyncio.create_task(self._summary_loop())
-        log.info("receiver startup: ingest lane open")
+        log.info("receiver startup: forwarder lane open (spool=%s)",
+                 spool_path)
 
     def _forward_point(self, point: Any) -> None:
-        """gateway 정규화 포인트 → 수신 입력큐 (opcua_json Body 재구성).
+        """gateway 정규화 포인트 → forwarder 제출 (opcua Body 재구성).
 
-        4.4절: run-id/Header 유실 금지. point가 run-id를 들고 있으면
-        그대로 Headers에 넣어 OtherRun 구분이 되게 한다.
-        온라인 정규화 경로의フォールバックであり、原形fast-pathは
-        main._gateway_submit が先に処理する.
+        원형 fast-path는 main._gateway_submit이 먼저 처리하고,
+        이 경로는 비표준 형상 폴백이다. run-id는 헤더로 보존한다.
         """
-        if self.receiver is None:
+        if self.forwarder is None:
             return
         stream = getattr(point, "stream", None)
         equipment_id = getattr(stream, "equipment_id", None)
@@ -99,7 +114,7 @@ class ReceiverComposition:
         try:
             iso = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
                    + _dt.timedelta(milliseconds=int(ts))).isoformat(
-                       timespec="milliseconds").replace("+00:00", "Z")
+                        timespec="milliseconds").replace("+00:00", "Z")
         except Exception:
             iso = str(ts)
         source = str(getattr(point, "source", "") or "").lower()
@@ -108,28 +123,24 @@ class ReceiverComposition:
         headers: dict = {}
         if run_id:
             headers["run-id"] = str(run_id)
-        elif self.receiver is not None:
-            headers["run-id"] = self.receiver.run_id
-        self.receiver.submit_bundle({
-            "Protocol": protocol,
-            "ReceivedAt": iso,
-            "Headers": headers,
-            "Body": {
-                "MessageId": str(getattr(point, "message_id", "")
-                                 or f"{equipment_id}:{signal_id}:{ts}"),
-                "EquipmentId": equipment_id,
-                "EquipmentType": str(getattr(point, "equipment_type", "") or ""),
-                "ProcessZone": str(getattr(point, "process_zone", "") or ""),
-                "RunId": headers.get("run-id", getattr(self.receiver, "run_id", "")),
-                "Node": {
-                    "SignalId": signal_id,
-                    "Value": value,
-                    "SourceTimestamp": iso,
-                    "EngineeringUnits": str(getattr(point, "unit", "") or ""),
-                    "DataType": dtype,
-                },
+        elif self.control.run_id:
+            headers["run-id"] = self.control.run_id
+        body = {
+            "MessageId": str(getattr(point, "message_id", "")
+                             or f"{equipment_id}:{signal_id}:{ts}"),
+            "EquipmentId": equipment_id,
+            "EquipmentType": str(getattr(point, "equipment_type", "") or ""),
+            "ProcessZone": str(getattr(point, "process_zone", "") or ""),
+            "RunId": headers.get("run-id", self.control.run_id),
+            "Node": {
+                "SignalId": signal_id,
+                "Value": value,
+                "SourceTimestamp": iso,
+                "EngineeringUnits": str(getattr(point, "unit", "") or ""),
+                "DataType": dtype,
             },
-        })
+        }
+        self.forwarder.submit_signal(body, headers, protocol)
 
     async def shutdown(self) -> None:
         task = getattr(self, "_summary_task", None)
@@ -139,8 +150,21 @@ class ReceiverComposition:
                 await task
             except asyncio.CancelledError:
                 pass
-        if self.receiver is not None:
-            self.receiver.stop()
+        try:
+            if self.gateway_ingress is not None:
+                await self.gateway_ingress.stop()
+        except Exception:
+            pass
+        try:
+            if self.forwarder is not None:
+                self.forwarder.stop()
+        except Exception:
+            pass
+        try:
+            if self.spool is not None:
+                self.spool.close()
+        except Exception:
+            pass
 
     async def _summary_loop(self) -> None:
         while True:
@@ -149,142 +173,27 @@ class ReceiverComposition:
             except asyncio.CancelledError:
                 break
             try:
-                self._log_summary()
-            except Exception as exc:
-                log.warning("summary failed: %s", exc)
+                if self.forwarder is not None:
+                    log.info("forwarder stats: %s", self.forwarder.stats())
+            except Exception:
+                log.warning("summary failed", exc_info=True)
 
-    def _log_summary(self) -> None:
-        """relay summary 박스와 같은 역할. 5초마다 1박스 (터미널 가시성).
-
-        in(수신) · save/load(DB 적재) · sent(sim 전송) · drop을 한눈에.
-        프로토콜별(kafka/mqtt/rest) 카운터도 lane 행에 표시한다.
-        """
-        import time as _time
-
-        from app.services.receiver2.db_backends import selected_backend
-        try:
-            db = selected_backend()
-        except Exception:
-            db = os.getenv("DATABASE", "questdb") or "questdb"
-        bar = "+" + "-" * 66 + "+"
-        if self.receiver is None:
-            log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n"
-                     "| %-64s |\n%s",
-                     bar, "receiver summary [idle]",
-                     "SRC:wait -> MK:- -> DB:%s -> OUT:omniverse" % db,
-                     bar, "kafka - | mqtt - | rest -   "
-                     "waiting for run start (POST /run/start)", bar)
-            return
-        r = self.receiver
-        c = r.counters
-        elapsed = max(_time.monotonic() - c.started_at, 1.0)
-        try:
-            recv = dict(c.received)
-        except Exception:
-            recv = {}
-        total_in = sum(recv.values())
-        drop = (c.duplicates + c.parse_errors + c.other_run
-                + c.bundle_duplicates + c.event_duplicates)
-        try:
-            depth = (r.input_queue.qsize() + r._load.depth()
-                     + r._record.depth())
-        except Exception:
-            depth = r.input_queue.qsize()
-        try:
-            last_db = dict(getattr(r._load, "last_rec", {}) or {})
-            rows = dict(last_db.get("Rows", {}) or {})
-            db_ms = last_db.get("Ms", 0)
-            db_note = (" skipped(%s)" % last_db.get("skipped")
-                       if last_db.get("skipped") else "")
-        except Exception:
-            rows, db_ms, db_note = {}, 0, ""
-        try:
-            omni = r._omni
-            sent = (getattr(omni, "pushed_msgs", 0),
-                    getattr(omni, "pushed_batches", 0),
-                    getattr(omni, "push_errors", 0))
-            push_on = "on" if getattr(omni, "enabled", False) else "off"
-        except Exception:
-            sent, push_on = (0, 0, 0), "?"
-        try:
-            lane_err = sum(
-                (v.get("errors", 0) if isinstance(v, dict) else 0)
-                for v in (self.lanes_stats() or {}).values())
-        except Exception:
-            lane_err = 0
-        src = "pc1" if r.test == 1 else "edge3"
-        mk = "bucket+judge" if r.test == 1 else "parse"
-        line1 = "receiver summary [test=%d run=%s]" % (r.test, r.run_id)
-        line2 = "SRC:%s -> MK:%s -> DB:%s -> OUT:omniverse(push %s)" % (
-            src, mk, db, push_on)
-        line3 = "kafka +%d | mqtt +%d | rest +%d | lane-err %d" % (
-            recv.get("Kafka", 0), recv.get("MQTT", 0),
-            recv.get("REST", 0), lane_err)
-        line4 = ("in +%d (%d) | bundle +%d | event +%d | drop +%d | "
-                 "depth %d | tps %.1f" % (
-                     total_in, total_in, c.bundles, c.events,
-                     drop, depth, total_in / elapsed))
-        line5 = ("save+load +%d rows (s:%d/b:%d/e:%d %.0fms%s) | "
-                 "sent +%d (%d batches, err %d)" % (
-                     sum(rows.values()), rows.get("samples", 0),
-                     rows.get("bundles", 0), rows.get("events", 0),
-                     db_ms or 0, db_note, sent[0], sent[1], sent[2]))
-        line6 = ("dup %d | late %d | parse %d | other-run %d | "
-                 "seq-ooo %d | b-dup %d | e-dup %d" % (
-                     c.duplicates, c.late, c.parse_errors, c.other_run,
-                     c.seq_out_of_order, c.bundle_duplicates,
-                     c.event_duplicates))
-        # 10절 측정지표 행: 묶음당 처리 시간 + CPU (전체 코어 대비 %)
-        try:
-            lat = r.latency_stats()
-        except Exception:
-            lat = {"n": 0, "avg": 0.0, "p95": 0.0, "max": 0.0}
-        try:
-            cpu = dict(getattr(getattr(r, "_cpu", None), "last", {}) or {})
-        except Exception:
-            cpu = {}
-        line7 = ("proc lat avg %.1fms p95 %.1fms (n=%d) | "
-                 "cpu %s%% mem %sMB" % (
-                     lat.get("avg", 0.0), lat.get("p95", 0.0),
-                     lat.get("n", 0),
-                     cpu.get("cpu", "-"), cpu.get("mem", "-")))
-        log.info("\n%s\n| %-64s |\n| %-64s |\n%s\n| %-64s |\n"
-                 "| %-64s |\n| %-64s |\n| %-64s |\n| %-64s |\n%s",
-                 bar, line1, line2, bar, line3, line4, line5, line6,
-                 line7, bar)
-
-    # -- run 제어에서 호출 --
+    # -- run 제어에서 호출 -------------------------------------------------
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
         from app.services.receiver2.broker_lanes import LaneManager
-        from app.services.receiver2.service import ReceiverService
 
-        # 이전 lane 정지 후 시험별 lane 기동 (끝-offset 재할당, 4.1절)
         try:
             if self.lanes is not None:
                 self.lanes.stop()
         except Exception:
             pass
         self.lanes = None
-        if self.receiver is not None:
-            try:
-                self.receiver.stop()
-            except Exception:
-                pass
-        results = "./results"
-        body = dict(body or {})
-        self.receiver = ReceiverService(
-            results, run_id, test,
-            t0=body.get("T0"), t_end=body.get("TEnd"),
-            manifest=body,
-            arrivals_every=int(body.get("ArrivalsEvery", 100) or 100),
-        )
-        self.receiver.start()
         try:
-            self.lanes = LaneManager(self.receiver)
+            self.lanes = LaneManager(self.forwarder)
             self.lanes.start(int(test))
         except Exception as exc:
             log.warning("lanes start failed: %s", exc)
-        return self.receiver
+        return self.forwarder
 
     def stop_lanes(self) -> None:
         try:
@@ -311,18 +220,10 @@ class ReceiverComposition:
         return {}
 
     def latest(self, limit: int = 700, equipment: str = "") -> dict:
-        if self.receiver is None:
+        if self.forwarder is None:
             return {"latest": {}}
-        try:
-            snap = self.receiver.snapshot(equipment=equipment or None,
-                                          limit=limit)
-        except TypeError:
-            snap = self.receiver.snapshot()
-            items = list(snap.items())[:limit]
-            snap = dict(items)
-            if equipment:
-                snap = {equipment: snap[equipment]} if equipment in snap else {}
-        return {"latest": snap}
+        return {"latest": self.forwarder.latest_snapshot(
+            equipment=equipment, limit=limit)}
 
     def health(self) -> dict:
         return {"ok": True, "service": "vantiq-receiver"}
@@ -331,11 +232,10 @@ class ReceiverComposition:
         return True, {"ready": True, "service": "vantiq-receiver"}
 
     def stats(self) -> dict:
-        if self.receiver is None:
-            return {"run": None, "totals": {}}
-        return {"run": self.receiver.run_id,
-                "test": self.receiver.test,
-                "totals": self.receiver.counters.totals()}
+        totals = self.forwarder.stats() if self.forwarder else {}
+        return {"run": self.control.run_id,
+                "test": self.lanes.test if self.lanes else None,
+                "totals": totals}
 
 
 def get_composition() -> ReceiverComposition:

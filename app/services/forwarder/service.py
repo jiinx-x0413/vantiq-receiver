@@ -1,0 +1,269 @@
+"""ForwardService: spool-backed, at-least-once delivery to the sim.
+
+Receives telemetry signals/reports and PC3-judged events, projects
+them onto sim wire shapes (see normalize.py — projection only, no
+judging), durably spools them, and POSTs batches to the sim
+product plane. Delivery is at-least-once: rows are acked (deleted)
+only after a 2xx, so crashes/resends are safe because the sim
+dedups by message_id (telemetry) / event_id (events).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from typing import Any, Callable, Optional
+
+from .normalize import (
+    event_to_envelope,
+    reading_to_message,
+    report_to_messages,
+    signal_to_message,
+)
+from .spool import Spool
+
+log = logging.getLogger("receiver.forwarder")
+
+
+def _utc_now_iso() -> str:
+    import datetime
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+def _httpx_poster(url: str, payload: dict, headers: dict) -> int:
+    import httpx
+
+    resp = httpx.post(url, json=payload, headers=headers, timeout=10.0)
+    return int(resp.status_code)
+
+
+class ForwardService:
+    def __init__(self, spool: Spool, poster: Optional[Callable] = None, *,
+                 ingest_url: str = "", events_url: str = "",
+                 token: str = "", batch: int = 500,
+                 event_batch: int = 100, interval_s: float = 0.05,
+                 retry_base_s: float = 0.2,
+                 retry_max_s: float = 5.0) -> None:
+        self._spool = spool
+        self._poster = poster or _httpx_poster
+        self._ingest_url = str(ingest_url or "")
+        self._events_url = str(events_url or "")
+        self._token = str(token or "")
+        self._batch = max(int(batch or 500), 1)
+        self._event_batch = max(int(event_batch or 100), 1)
+        self._interval_s = max(float(interval_s or 0.05), 0.005)
+        self._retry_base_s = max(float(retry_base_s or 0.2), 0.01)
+        self._retry_max_s = max(float(retry_max_s or 5.0),
+                                self._retry_base_s)
+        self._seq_lock = threading.Lock()
+        self._seq: dict = {}
+        self._latest: dict = {}
+        self._latest_lock = threading.Lock()
+        self._recent_events: list = []
+        self._recent_lock = threading.Lock()
+        self._event_seq = 0
+        self._stop = threading.Event()
+        self._threads: list = []
+        self.received_telemetry = 0
+        self.received_events = 0
+        self.dlq = 0
+        self.sent_telemetry = 0
+        self.sent_events = 0
+        self.retries = 0
+        self._counter_lock = threading.Lock()
+
+    # -- sequencing / latest ---------------------------------------------
+    def _next_seq(self, equipment_id: str, signal_id: str) -> int:
+        key = (equipment_id, signal_id)
+        with self._seq_lock:
+            nxt = int(self._seq.get(key, 0)) + 1
+            self._seq[key] = nxt
+            return nxt
+
+    def _note_latest(self, messages) -> None:
+        try:
+            with self._latest_lock:
+                for m in messages or []:
+                    unit = m.get("equipment_id")
+                    sid = m.get("signal_id")
+                    if not unit or not sid:
+                        continue
+                    view = self._latest.setdefault(unit, {
+                        "EquipmentType": m.get("equipment_type", ""),
+                        "Zone": m.get("zone", ""),
+                        "Last": {},
+                    })
+                    view["Last"][sid] = [m.get("value"),
+                                         m.get("event_time", "")]
+        except Exception:
+            pass
+
+    # -- submit side (lanes / REST) ---------------------------------------
+    def submit_signal(self, body, headers=None, protocol: str = "") -> bool:
+        msg = signal_to_message(body, headers, protocol, self._next_seq)
+        if msg is None:
+            with self._counter_lock:
+                self.dlq += 1
+            log.warning("forwarder dlq: unmappable signal body")
+            return True  # consumed deliberately (counted), never wedges lane
+        return self._enqueue("telemetry", [msg], count_event=False)
+
+    def submit_reading(self, reading) -> bool:
+        msg = reading_to_message(reading, self._next_seq)
+        if msg is None:
+            with self._counter_lock:
+                self.dlq += 1
+            return True
+        return self._enqueue("telemetry", [msg], count_event=False)
+
+    def submit_report(self, body, headers=None, protocol: str = "") -> bool:
+        messages = report_to_messages(body, self._next_seq)
+        if messages is None:
+            with self._counter_lock:
+                self.dlq += 1
+            log.warning("forwarder dlq: unmappable report body")
+            return True
+        return self._enqueue("telemetry", messages, count_event=False)
+
+    def submit_event(self, body) -> bool:
+        envelope = event_to_envelope(body)
+        if envelope is None:
+            with self._counter_lock:
+                self.dlq += 1
+            log.warning("forwarder dlq: unmappable event body")
+            return True
+        with self._recent_lock:
+            self._event_seq += 1
+            self._recent_events.append(
+                dict(envelope, _seq=self._event_seq))
+            if len(self._recent_events) > 2000:
+                del self._recent_events[:1000]
+        return self._enqueue("event", [envelope], count_event=True)
+
+    def _enqueue(self, kind: str, payloads: list, *,
+                 count_event: bool) -> bool:
+        if kind == "telemetry":
+            self._note_latest(payloads)
+        ok = self._spool.enqueue_and_wait(kind, payloads, timeout_s=None)
+        if ok:
+            with self._counter_lock:
+                if kind == "telemetry":
+                    self.received_telemetry += len(payloads)
+                else:
+                    self.received_events += len(payloads)
+        return bool(ok)
+
+    # -- sender side --------------------------------------------------------
+    def _headers(self) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def _sender_loop(self, kind: str) -> None:
+        limit = self._event_batch if kind == "event" else self._batch
+        backoff = self._retry_base_s
+        while not self._stop.is_set():
+            rows = self._spool.take(kind, limit)
+            if not rows:
+                self._stop.wait(self._interval_s)
+                continue
+            ids = [r[0] for r in rows]
+            payloads = [r[1] for r in rows]
+            try:
+                if kind == "event":
+                    doc = {"schema_version": "1.0",
+                           "batch_id": f"rx2e-{uuid.uuid4().hex[:12]}",
+                           "sent_at": _utc_now_iso(),
+                           "events": payloads}
+                    url = self._events_url
+                else:
+                    doc = {"schema_version": "1.0",
+                           "batch_id": f"rx2-{uuid.uuid4().hex[:12]}",
+                           "sent_at": _utc_now_iso(),
+                           "messages": payloads}
+                    url = self._ingest_url
+                status = int(self._poster(url, doc, self._headers()))
+            except Exception:
+                status = 0
+            if 200 <= status < 300:
+                self._spool.ack(kind, ids)
+                with self._counter_lock:
+                    if kind == "event":
+                        self.sent_events += len(ids)
+                    else:
+                        self.sent_telemetry += len(ids)
+                backoff = self._retry_base_s
+            else:
+                with self._counter_lock:
+                    self.retries += 1
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2.0, self._retry_max_s)
+
+    def start(self) -> bool:
+        if self._threads:
+            return True
+        if not self._ingest_url and not self._events_url:
+            return False
+        self._stop.clear()
+        for kind in ("telemetry", "event"):
+            url = self._ingest_url if kind == "telemetry" else self._events_url
+            if not url:
+                continue
+            t = threading.Thread(target=self._sender_loop, args=(kind,),
+                                 name=f"forwarder-{kind}", daemon=True)
+            t.start()
+            self._threads.append(t)
+        return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        for t in self._threads:
+            try:
+                t.join(timeout=max(float(timeout or 0.0), 0.0))
+            except Exception:
+                pass
+        self._threads = []
+
+    def is_running(self) -> bool:
+        return any(t.is_alive() for t in self._threads)
+
+    # -- read side (compat endpoints) ---------------------------------------
+    def latest_snapshot(self, equipment: str = "", limit: int = 700) -> dict:
+        with self._latest_lock:
+            if equipment:
+                one = self._latest.get(equipment)
+                return {equipment: one} if one else {}
+            items = list(self._latest.items())[:max(int(limit or 700), 1)]
+            return {k: dict(v, Last=dict(v.get("Last") or {}))
+                    for k, v in items}
+
+    def recent_events(self) -> list:
+        with self._recent_lock:
+            return list(self._recent_events)
+
+    def events_since(self, since: int = 0, limit: int = 200) -> tuple:
+        """GET /events compat: (items after cursor, latest seq)."""
+        with self._recent_lock:
+            items = [e for e in self._recent_events
+                     if int(e.get("_seq", 0)) > int(since or 0)]
+            latest = self._event_seq
+        return items[:max(int(limit or 200), 1)], latest
+
+    def stats(self) -> dict:
+        with self._counter_lock:
+            base = {
+                "received_telemetry": self.received_telemetry,
+                "received_events": self.received_events,
+                "dlq": self.dlq,
+                "sent_telemetry": self.sent_telemetry,
+                "sent_events": self.sent_events,
+                "retries": self.retries,
+            }
+        base["spool"] = self._spool.counts()
+        base["running"] = self.is_running()
+        return base

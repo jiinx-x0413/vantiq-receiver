@@ -1,20 +1,18 @@
-"""브로커 수신 lane (사양서 2·4·6절, 시험1+시험2 실수신).
+"""브로커 수신 lane (중계 전용 — 판정 없음).
 
-Half-duplex가 아니다: 시험별로 붙는 곳이 다르다.
 - 시험1(1→5): SENDER broker. Kafka fab.telemetry.* 15topic(45 partition,
-  끝-offset 직접할당, consumer group 없음) + MQTT fab/# QoS1.
+  안정 consumer group, 커밋된 offset부터 재개) + MQTT fab/# QoS1
+  (persistent session).
 - 시험2(1→3→5): EDGE broker. Kafka fab.report.* 15topic + fab.report.events
-  (partition은 런타임 발견) + MQTT rep/# QoS1.
+  (partition은 런타임 발견) + MQTT rep/# QoS1 (persistent session).
 
 스레드 모델: lane당 데몬 스레드 1개 (동기 poll 루프). framing 후
-receiver 메서드를 직접 호출한다 (모두 non-blocking, 무손실):
-- telemetry 신호 → receiver.ingest_envelope() (시험1 엔진)
-- 묶음 보고서 → receiver.ingest_report() (시험2 ① 해석)
-- 이벤트 → receiver.submit_event() (시험2 ② 즉시)
-REST는 uvicorn 라우터(router.py)가 받아 main._gateway_submit 계열로 넣는다.
+forwarder 제출 메서드를 직접 호출한다. 제출은 spool durable 기록까지
+블로킹하므로 Kafka offset은 스풀 커밋 뒤에만 전진한다 (크래시 시
+브로커가 재전송하고 sim이 중복 제거). 스풀이 차면 제출이 대기 →
+lane이 poll을 멈춰 브로커가 보관한다 (백프레셔, 유실 아님).
 
-Ready (11.1절): Kafka=끝-offset 할당 완료, MQTT=SUBACK 수신, REST=상시 True.
-버리지 않는다: receiver 큐가 unbounded라 lane은 절대 pause하지 않는다.
+Ready (11.1절): Kafka=offset 할당 완료, MQTT=SUBACK 수신, REST=상시 True.
 """
 from __future__ import annotations
 
@@ -129,7 +127,10 @@ class KafkaLane:
         consumer = KafkaConsumer(
             bootstrap_servers=self.host,
             enable_auto_commit=False,
-            group_id=None,
+            # 안정 group: 스풀 커밋 뒤 수동 커밋한 offset부터 재개한다.
+            # group_id=None이면 커밋 자체가 불가능해 크래시 시 백로그 유실.
+            group_id=os.getenv("RECEIVER_KAFKA_GROUP",
+                               "vantiq-receiver-fwd"),
             request_timeout_ms=10000,
             api_version_auto_timeout_ms=5000,
         )
@@ -144,16 +145,26 @@ class KafkaLane:
                     plist = range(3)  # 배포 확정 전 가정값 (사양서 2절)
                 parts.extend(TopicPartition(t, p) for p in plist)
             consumer.assign(parts)
-            # 4.1절: 끝 offset 숫자 조회 후 직접 할당 (group 없음)
+            # 커밋된 offset이 있으면 거기서 재개 (크래시 무손실),
+            # 없으면 끝 offset (첫 기동). 제출(스풀 커밋) 뒤에만 전진.
             try:
                 ends = consumer.end_offsets(parts)
-                for tp, off in ends.items():
+            except Exception:
+                ends = {}
+            for tp in parts:
+                done = False
+                try:
+                    committed = consumer.committed(tp)
+                    if committed is not None and committed.offset >= 0:
+                        consumer.seek(tp, committed.offset)
+                        done = True
+                except Exception:
+                    pass
+                if not done:
                     try:
-                        consumer.seek(tp, off)
+                        consumer.seek(tp, ends.get(tp, 0))
                     except Exception:
                         continue
-            except Exception:
-                pass
             self.ready.set()
             while not self._stop.is_set():
                 try:
@@ -165,18 +176,37 @@ class KafkaLane:
                     continue
                 if not batch:
                     continue
+                last_ok: dict = {}
                 for records in batch.values():
                     for rec in records:
                         if self._stop.is_set():
                             break
-                        self._handle_kafka_python(rec)
+                        if self._handle_kafka_python(rec):
+                            last_ok[(rec.topic, rec.partition)] = rec.offset
+                self._commit_kafka_python(consumer, last_ok)
         finally:
             try:
                 consumer.close()
             except Exception:
                 pass
 
-    def _handle_kafka_python(self, rec) -> None:
+    def _commit_kafka_python(self, consumer, last_ok: dict) -> None:
+        """스풀 durable 커밋이 끝난 배치의 끝 offset만 전진 (lane 스레드 전용)."""
+        if not last_ok:
+            return
+        try:
+            from kafka import TopicPartition
+            from kafka.structs import OffsetAndMetadata
+
+            offsets = {}
+            for (topic, part), off in last_ok.items():
+                offsets[TopicPartition(topic, part)] = OffsetAndMetadata(
+                    int(off) + 1, "")
+            consumer.commit(offsets=offsets)
+        except Exception:
+            pass
+
+    def _handle_kafka_python(self, rec) -> bool:
         try:
             topic = getattr(rec, "topic", "")
             key = getattr(rec, "key", None)
@@ -196,12 +226,16 @@ class KafkaLane:
                     continue
             body = _parse_json_bytes(getattr(rec, "value", b""))
             if body is None:
-                return
+                return False
             self.received += 1
-            self._cb({"transport": "kafka", "topic": topic, "key": key,
-                      "headers": headers, "body": body})
+            return bool(self._cb({"transport": "kafka", "topic": topic,
+                                  "key": key, "headers": headers,
+                                  "body": body,
+                                  "partition": getattr(rec, "partition"),
+                                  "offset": getattr(rec, "offset")}))
         except Exception:
             self.errors += 1
+            return False
 
     # -- confluent-kafka --
     def _run_confluent(self) -> None:
@@ -209,7 +243,9 @@ class KafkaLane:
         consumer = Consumer({
             "bootstrap.servers": self.host,
             "enable.auto.commit": False,
-            "group.id": f"rx2-{uuid.uuid4().hex[:8]}",
+            # 안정 group (스풀 커밋 후 수동 커밋으로 재개 지점 유지)
+            "group.id": os.getenv("RECEIVER_KAFKA_GROUP",
+                                  "vantiq-receiver-fwd"),
         })
         try:
             parts: list = []
@@ -223,10 +259,20 @@ class KafkaLane:
                     plist = [0, 1, 2]
                 parts.extend(TopicPartition(t, p) for p in plist)
             consumer.assign(parts)
+            try:
+                committed = {(c.topic, c.partition): c.offset
+                             for c in consumer.committed(parts, timeout=5.0)}
+            except Exception:
+                committed = {}
             for tp in parts:
                 try:
-                    _low, high = consumer.get_watermark_offsets(tp, timeout=5.0)
-                    consumer.seek(tp, high)
+                    start = committed.get((tp.topic, tp.partition), -1)
+                    if start is not None and start >= 0:
+                        consumer.seek(tp, start)
+                    else:
+                        _low, high = consumer.get_watermark_offsets(
+                            tp, timeout=5.0)
+                        consumer.seek(tp, high)
                 except Exception:
                     continue
             self.ready.set()
@@ -236,6 +282,7 @@ class KafkaLane:
                 except Exception:
                     time.sleep(1.0)
                     continue
+                last_ok: dict = {}
                 for m in msgs or []:
                     if m is None:
                         continue
@@ -244,14 +291,32 @@ class KafkaLane:
                             continue
                     except Exception:
                         pass
-                    self._handle_confluent(m)
+                    if self._handle_confluent(m):
+                        try:
+                            last_ok[(m.topic(), m.partition())] = m.offset()
+                        except Exception:
+                            pass
+                self._commit_confluent(consumer, last_ok)
         finally:
             try:
                 consumer.close()
             except Exception:
                 pass
 
-    def _handle_confluent(self, m) -> None:
+    def _commit_confluent(self, consumer, last_ok: dict) -> None:
+        """스풀 durable 커밋이 끝난 배치의 끝 offset만 전진 (lane 스레드 전용)."""
+        if not last_ok:
+            return
+        try:
+            from confluent_kafka import TopicPartition
+
+            offsets = [TopicPartition(t, p, int(o) + 1)
+                       for (t, p), o in last_ok.items()]
+            consumer.commit(offsets=offsets, async_=False)
+        except Exception:
+            pass
+
+    def _handle_confluent(self, m) -> bool:
         try:
             headers = {}
             for item in (m.headers() or []):
@@ -270,15 +335,19 @@ class KafkaLane:
                     key = str(key)
             body = _parse_json_bytes(m.value())
             if body is None:
-                return
+                return False
             topic = m.topic()
             if isinstance(topic, (bytes, bytearray)):
                 topic = topic.decode("utf-8", "ignore")
             self.received += 1
-            self._cb({"transport": "kafka", "topic": topic, "key": key,
-                      "headers": headers, "body": body})
+            return bool(self._cb({"transport": "kafka", "topic": topic,
+                                  "key": key, "headers": headers,
+                                  "body": body,
+                                  "partition": m.partition(),
+                                  "offset": m.offset()}))
         except Exception:
             self.errors += 1
+            return False
 
 
 # --------------------------------------------------------------------------
@@ -313,7 +382,10 @@ class MqttLane:
 
     def _make_client(self):
         import paho.mqtt.client as mqtt
-        cid = f"rx2-{uuid.uuid4().hex[:8]}"
+        # 고정 client id + persistent session: 브로커가 오프라인 중에도
+        # QoS1 메시지를 세션 큐에 쌓아 재접속 시 재전송한다 (무손실).
+        cid = os.getenv("RECEIVER_MQTT_CLIENT_ID",
+                        "vantiq-receiver-fwd-mqtt")
         # MQTT5 우선 (사용자 속성 run-id), 실패하면 v311 폴백
         for proto in (getattr(mqtt, "MQTTv5", None), mqtt.MQTTv311):
             if proto is None:
@@ -322,9 +394,10 @@ class MqttLane:
                 try:
                     client = mqtt.Client(
                         mqtt.CallbackAPIVersion.VERSION2, cid,
-                        protocol=proto)
+                        protocol=proto, clean_session=False)
                 except Exception:
-                    client = mqtt.Client(cid, protocol=proto)
+                    client = mqtt.Client(cid, protocol=proto,
+                                         clean_session=False)
                 return client, proto == getattr(mqtt, "MQTTv5", None)
             except Exception:
                 continue
@@ -346,7 +419,14 @@ class MqttLane:
         client.on_subscribe = self._on_subscribe
         client.on_message = self._on_message
         client.on_disconnect = self._on_disconnect
-        client.connect(self.host, self.port, keepalive=30)
+        try:
+            if _is_v5:
+                client.connect(self.host, self.port, keepalive=30,
+                               clean_start=False)
+            else:
+                client.connect(self.host, self.port, keepalive=30)
+        except TypeError:
+            client.connect(self.host, self.port, keepalive=30)
         client.loop_forever()
 
     def _on_connect(self, client, userdata, flags, rc, *args) -> None:
@@ -411,14 +491,14 @@ def _split_host(url_or_host: str, default_port: int) -> tuple:
 class LaneManager:
     """시험별 broker lane 집합. open_run 때 start(test), 종료 때 stop."""
 
-    def __init__(self, receiver, activity_cb=None) -> None:
-        self._rx = receiver
+    def __init__(self, forwarder, activity_cb=None) -> None:
+        self._fwd = forwarder
         self._touch = activity_cb or (lambda: None)
         self._lanes: list = []
         self.test: int | None = None
 
-    # -- framing: broker 기록 → receiver 투입 (전부 non-blocking) --
-    def _cb_telemetry(self, rec: dict) -> None:
+    # -- framing: broker 기록 → forwarder 제출 (스풀 durable까지 블로킹) --
+    def _cb_telemetry(self, rec: dict) -> bool:
         try:
             headers = dict(rec.get("headers") or {})
             body = rec.get("body") or {}
@@ -426,14 +506,13 @@ class LaneManager:
                     "run-id" not in headers and "X-Run-Id" not in headers):
                 headers["run-id"] = body["RunId"]
             transport = str(rec.get("transport", "kafka")).upper()
-            self._rx.ingest_envelope({"Headers": headers, "Body": body},
-                                     protocol=transport,
-                                     received_at=_utc_now_iso())
+            ok = self._fwd.submit_signal(body, headers, transport)
             self._touch()
+            return bool(ok)
         except Exception:
-            pass
+            return False
 
-    def _cb_report_or_event(self, rec: dict) -> None:
+    def _cb_report_or_event(self, rec: dict) -> bool:
         try:
             topic = str(rec.get("topic", ""))
             headers = dict(rec.get("headers") or {})
@@ -441,16 +520,15 @@ class LaneManager:
             if isinstance(body.get("RunId"), str) and (
                     "run-id" not in headers and "X-Run-Id" not in headers):
                 headers["run-id"] = body["RunId"]
-            now = _utc_now_iso()
             if topic == EVENTS_TOPIC or "events" in topic:
-                self._rx.submit_event({"Body": body, "ReceivedAt": now,
-                                       "Protocol": "KAFKA"})
+                ok = self._fwd.submit_event(body)
             else:
-                self._rx.ingest_report(body, headers, protocol="KAFKA",
-                                       received_at=now)
+                transport = str(rec.get("transport", "kafka")).upper()
+                ok = self._fwd.submit_report(body, headers, transport)
             self._touch()
+            return bool(ok)
         except Exception:
-            pass
+            return False
 
     def _mqtt_topic_ok(self, topic: str) -> bool:
         # fab/<구역>/<유형>/<설비>/telemetry (5seg) 또는
@@ -460,13 +538,12 @@ class LaneManager:
             return True
         return len(parts) == 4 and parts[0] == "rep"
 
-    def _cb_mqtt(self, rec: dict, test: int) -> None:
+    def _cb_mqtt(self, rec: dict, test: int) -> bool:
         if not self._mqtt_topic_ok(str(rec.get("topic", ""))):
-            return
+            return True  # 소비한 것으로 간주 (라우팅 불가 토픽은 버림)
         if test == 1:
-            self._cb_telemetry(rec)
-        else:
-            self._cb_report_or_event(rec)
+            return self._cb_telemetry(rec)
+        return self._cb_report_or_event(rec)
 
     # -- 기동 --
     def start(self, test: int) -> None:
