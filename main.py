@@ -219,7 +219,30 @@ def serve_all() -> None:
             for t in threads:
                 t.join(timeout=0.5)
     except KeyboardInterrupt:
-        pass
+        # 서버에 종료를 알리고 워커 스레드들을 제한 시간 안에 정리한다.
+        for srv in servers:
+            try:
+                srv.should_exit = True
+            except Exception:
+                pass
+        import time as _time
+
+        _deadline = _time.monotonic() + 10.0
+        while any(t.is_alive() for t in threads) \
+                and _time.monotonic() < _deadline:
+            try:
+                for t in threads:
+                    t.join(timeout=0.5)
+            except KeyboardInterrupt:
+                break
+    finally:
+        # lifespan 종료가 이미 돌았다면 멱등하게 통과한다 (composition 락+가드).
+        try:
+            import asyncio as _aio
+
+            _aio.run(get_composition().shutdown())
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

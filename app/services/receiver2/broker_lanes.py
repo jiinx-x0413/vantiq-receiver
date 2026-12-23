@@ -540,6 +540,7 @@ class MqttLane:
         # callback only enqueues; a worker thread owns cb+spool.
         self._inbox: queue.Queue = queue.Queue(maxsize=10000)
         self._worker = None
+        self._manual_ack = False
         self.dropped_queue_full = 0
 
     def start(self) -> None:
@@ -575,18 +576,33 @@ class MqttLane:
                     batch.append(self._inbox.get_nowait())
                 except queue.Empty:
                     break
+            oks = None
             try:
                 if self._on_batch is not None:
-                    self._on_batch(batch)
+                    res = self._on_batch(batch)
+                    oks = list(res) if isinstance(res, (list, tuple)) else None
                 else:
+                    oks = []
                     for rec in batch:
-                        self._cb(rec)
+                        try:
+                            oks.append(bool(self._cb(rec)))
+                        except Exception as exc:
+                            self.errors += 1
+                            log.warning("mqtt lane %s record handling failed: %s: %s",
+                                        self.name, type(exc).__name__, exc)
+                            oks.append(False)
             except Exception as exc:
                 self.errors += 1
                 log.warning("mqtt lane %s batch handling failed: %s: %s",
                             self.name, type(exc).__name__, exc)
+                oks = None
             finally:
-                for rec in batch:
+                for idx, rec in enumerate(batch):
+                    # 수동 ACK: 배치 처리가 성공한 레코드만 발행자에게 확인한다.
+                    # 실패분은 ACK하지 않아 브로커가 재전송한다 (무손실 유지).
+                    if self._manual_ack and isinstance(rec, dict) \
+                            and oks is not None and idx < len(oks) and oks[idx]:
+                        self._ack_rec(rec)
                     done = rec.get("_done") if isinstance(rec, dict) else None
                     if done is not None:
                         done.set()
@@ -594,10 +610,6 @@ class MqttLane:
                         self._inbox.task_done()
                     except Exception:
                         pass
-                try:
-                    self._inbox.task_done()
-                except Exception:
-                    pass
 
     def _make_client(self):
         import paho.mqtt.client as mqtt
@@ -608,22 +620,38 @@ class MqttLane:
         clean = _mqtt_clean_session()
         cid = os.getenv("RECEIVER_MQTT_CLIENT_ID",
                         "vantiq-receiver-fwd-mqtt")
-        # MQTT5 우선 (사용자 속성 run-id), 실패하면 v311 폴백
+        # MQTT5 우선 (사용자 속성 run-id), 실패하면 v311 폴백.
+        # manual_ack=True면 PUBACK를 워커가 스풀 커밋 뒤에 보내므로
+        # 네트워크 스레드가 건마다 대기하지 않는다 (처리량 병목 제거).
+        # 지원하지 않는 paho면 수동 ACK 없이 기존 done-wait 방식으로 폴백한다.
         for proto in (getattr(mqtt, "MQTTv5", None), mqtt.MQTTv311):
             if proto is None:
                 continue
-            try:
+            for use_manual in (True, False):
+                kw = dict(protocol=proto, clean_session=clean)
+                if use_manual:
+                    kw["manual_ack"] = True
                 try:
-                    client = mqtt.Client(
-                        mqtt.CallbackAPIVersion.VERSION2, cid,
-                        protocol=proto, clean_session=clean)
+                    try:
+                        client = mqtt.Client(
+                            mqtt.CallbackAPIVersion.VERSION2, cid, **kw)
+                    except Exception:
+                        client = mqtt.Client(cid, **kw)
+                    return client, proto == getattr(mqtt, "MQTTv5", None), use_manual
                 except Exception:
-                    client = mqtt.Client(cid, protocol=proto,
-                                         clean_session=clean)
-                return client, proto == getattr(mqtt, "MQTTv5", None)
-            except Exception:
-                continue
+                    continue
         raise RuntimeError("no mqtt client")
+
+    def _ack_rec(self, rec: dict) -> None:
+        mid = rec.get("_mid")
+        qos = int(rec.get("_qos") or 0)
+        client = rec.get("_client") or self._client
+        if mid is None or qos < 1 or client is None:
+            return
+        try:
+            client.ack(mid, qos)
+        except Exception:
+            pass
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -637,7 +665,8 @@ class MqttLane:
                 time.sleep(3.0)  # 재접속 백오프 (판단·채점과 무관)
 
     def _run_once(self) -> None:
-        client, _is_v5 = self._make_client()
+        client, _is_v5, manual = self._make_client()
+        self._manual_ack = manual
         self._client = client
         client.on_connect = self._on_connect
         client.on_subscribe = self._on_subscribe
@@ -699,23 +728,38 @@ class MqttLane:
                             topic, msg.payload, "unparseable JSON message")
                     except Exception:
                         pass
+                if self._manual_ack:
+                    # DLQ로 기록해 의도적으로 소비했으므로 ACK해 inflight를 비운다.
+                    self._ack_rec({"_mid": getattr(msg, "mid", None),
+                                   "_qos": getattr(msg, "qos", 1),
+                                   "_client": client})
                 return
             self.received += 1
             done = threading.Event()
             rec = {"transport": "mqtt", "topic": topic, "key": None,
-                   "headers": props, "body": body, "_done": done}
-            # Worker owns spool commit; this thread waits for it (bounded
+                   "headers": props, "body": body, "_done": done,
+                   "_mid": getattr(msg, "mid", None),
+                   "_qos": getattr(msg, "qos", 1), "_client": client}
+            put_ok = False
+            # Worker owns spool commit. Manual ACK 모드에서는 큐에 넣고
+            # 바로 복귀해 PUBACK는 워커가 스풀 커밋 뒤에 보낸다.
+            # 폴백 모드에서는 이 스레드가 완료를 기다린다 (bounded
             # well under the 30s keepalive) so QoS1 PUBACK still follows
             # durable spool in the normal path.
             while not self._stop.is_set():
                 try:
                     self._inbox.put(rec, timeout=1.0)
+                    put_ok = True
                     break
                 except queue.Full:
                     self.dropped_queue_full += 1
                     log.warning("mqtt lane %s inbox full, holding callback",
                                 self.name)
                     continue
+            if not put_ok:
+                return
+            if self._manual_ack:
+                return
             if not done.wait(timeout=25.0):
                 log.warning(
                     "mqtt lane %s spool wait timed out on %s; PUBACK "

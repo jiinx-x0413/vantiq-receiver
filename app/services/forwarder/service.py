@@ -83,6 +83,8 @@ class ForwardService:
         # Set per run by composition; None = relay only.
         self.test1_engine = None
         self._engine_warned = False
+        self._engine_q = None
+        self._engine_thread = None
         self._arrivals_every = max(int(arrivals_every or 100), 1)
         self._arrival_seen = 0
         self._proto_counts: dict = {}
@@ -359,17 +361,69 @@ class ForwardService:
             self._feed_test1_engine(body, headers)
         return results
 
+    def attach_engine_worker(self) -> None:
+        """엔진 공급을 전용 스레드로 분리한다 (lane 스레드는 큐에 넣고 복귀).
+
+        워커가 없으면 _feed_test1_engine이 직접 공급한다 (테스트/폴백).
+        """
+        if getattr(self, "test1_engine", None) is None:
+            return
+        if self._engine_thread is not None:
+            return
+        import queue as _queue
+
+        self._engine_q = _queue.Queue()
+        self._engine_thread = threading.Thread(
+            target=self._engine_loop, name="test1-engine", daemon=True)
+        self._engine_thread.start()
+
+    def detach_engine_worker(self) -> None:
+        """엔진 큐를 끝까지 비운 뒤 워커를 종료한다 (join, 타임아웃 포함)."""
+        q = self._engine_q
+        t = self._engine_thread
+        self._engine_q = None
+        self._engine_thread = None
+        if q is not None:
+            q.put(None)
+        if t is not None:
+            t.join(timeout=30.0)
+
+    def _engine_loop(self) -> None:
+        q = self._engine_q
+        eng = self.test1_engine
+        if eng is None or q is None:
+            return
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            body, headers, arrival_ms = item
+            try:
+                eng.feed_envelope(
+                    {"Headers": headers, "Body": body},
+                    arrival_ms=arrival_ms)
+            except Exception as exc:  # fail-open
+                if not self._engine_warned:
+                    self._engine_warned = True
+                    log.warning("test1 engine feed failed (fail-open): %s: %s",
+                                type(exc).__name__, exc)
+
     def _feed_test1_engine(self, body, headers) -> None:
         """시험1 묶음·판정 엔진에 표본을 넘긴다 (기록 전용, 실패해도 중계는 계속)."""
         eng = getattr(self, "test1_engine", None)
         if eng is None:
             return
-        try:
-            import time as _time
+        import time as _time
 
+        arrival_ms = int(_time.time() * 1000)
+        q = self._engine_q
+        if q is not None:
+            q.put((body, dict(headers or {}), arrival_ms))
+            return
+        try:
             eng.feed_envelope(
                 {"Headers": dict(headers or {}), "Body": body},
-                arrival_ms=int(_time.time() * 1000))
+                arrival_ms=arrival_ms)
         except Exception as exc:  # fail-open
             if not self._engine_warned:
                 self._engine_warned = True

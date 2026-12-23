@@ -242,3 +242,117 @@ class Spool:
                 conn.close()
             except Exception:
                 pass
+
+
+class MemorySpool:
+    """인메모리 스풀: 디스크 커밋 없이 큐에만 쌓는다 (속도 우선).
+
+    Spool(SQLite)과 같은 인터페이스(enqueue_and_wait/take/ack/counts/
+    pending/backup_to/clear_all/close)를 제공한다. 페이로드는 JSON
+    텍스트로 저장한다. 프로세스가 죽으면 대기 행이 사라지므로
+    RECEIVER_SPOOL_BACKEND=memory를 켤 때는 무손실 보장을 포기한다.
+    한도는 대기 행 수 기준 백프레셔로 동작한다.
+    """
+
+    def __init__(self, max_rows: int = 500000, path: str = "") -> None:
+        from collections import OrderedDict
+
+        self._rows = {kind: OrderedDict() for kind in _KINDS}
+        self._cond = threading.Condition()
+        self._max_rows = max(1, int(max_rows or 500000))
+        self._next_id = 1
+        self._closed = False
+        self._path = str(path or "")
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def _pending_locked(self) -> int:
+        return sum(len(rows) for rows in self._rows.values())
+
+    def enqueue_and_wait(self, kind: str, payloads: list,
+                         *, timeout_s: Optional[float] = None) -> bool:
+        """행들을 큐에 넣고 즉시 True (디스크 커밋 없음). 한도 초과 시 대기한다."""
+        if kind not in _KINDS:
+            raise ValueError(f"spool kind must be one of {_KINDS}: {kind!r}")
+        if not payloads:
+            return True
+        texts = [json.dumps(p, ensure_ascii=False, separators=(",", ":"))
+                 for p in payloads]
+        deadline = None if timeout_s is None else (
+            time.monotonic() + max(float(timeout_s or 0.0), 0.0))
+        with self._cond:
+            while True:
+                if self._closed:
+                    return False
+                if self._pending_locked() + len(texts) <= self._max_rows:
+                    break
+                remaining = (None if deadline is None
+                             else deadline - time.monotonic())
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            rows = self._rows[kind]
+            for text in texts:
+                rows[self._next_id] = text
+                self._next_id += 1
+            self._cond.notify_all()
+        return True
+
+    def take(self, kind: str, limit: int) -> list:
+        """Oldest rows first as [(rowid, payload_dict), ...] (삭제하지 않음)."""
+        if kind not in _KINDS:
+            return []
+        with self._cond:
+            items = list(self._rows[kind].items())[:max(int(limit or 0), 0)]
+        out = []
+        for row_id, text in items:
+            try:
+                out.append((int(row_id), json.loads(text)))
+            except Exception:
+                continue
+        return out
+
+    def ack(self, kind: str, ids: list) -> None:
+        """전달 완료된 행을 삭제한다 (용량 해제)."""
+        if kind not in _KINDS or not ids:
+            return
+        with self._cond:
+            rows = self._rows[kind]
+            for i in ids:
+                rows.pop(int(i), None)
+            self._cond.notify_all()
+
+    def counts(self) -> dict:
+        with self._cond:
+            return {kind: len(self._rows[kind]) for kind in _KINDS}
+
+    def pending(self) -> int:
+        with self._cond:
+            return self._pending_locked()
+
+    def backup_to(self, dest) -> None:
+        """대기 행들을 JSONL로 백업한다 ({"kind","id","payload"} 한 줄씩)."""
+        with self._cond:
+            snapshot = [(kind, rid, text)
+                        for kind in _KINDS
+                        for rid, text in self._rows[kind].items()]
+        with open(dest, "w", encoding="utf-8") as fh:
+            for kind, rid, text in snapshot:
+                fh.write(json.dumps(
+                    {"kind": kind, "id": rid, "payload": json.loads(text)},
+                    ensure_ascii=False) + "\n")
+
+    def clear_all(self) -> int:
+        with self._cond:
+            cleared = self._pending_locked()
+            for rows in self._rows.values():
+                rows.clear()
+            self._cond.notify_all()
+        return int(cleared)
+
+    def close(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()

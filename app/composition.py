@@ -156,7 +156,7 @@ class ReceiverComposition:
             pass
 
         from app.services.forwarder.service import ForwardService
-        from app.services.forwarder.spool import Spool
+        from app.services.forwarder.spool import MemorySpool, Spool
 
         spool_path = os.getenv("RECEIVER_SPOOL_PATH",
                                str(Path(self.results_dir) / "spool.db"))
@@ -166,7 +166,14 @@ class ReceiverComposition:
                                      "500000") or 500000)
         except Exception:
             max_rows = 500_000
-        self.spool = Spool(spool_path, max_rows=max_rows)
+        # 속도 우선 기본값은 인메모리 스풀이다. SQLite 스풀은
+        # RECEIVER_SPOOL_BACKEND=sqlite 로 되돌릴 수 있다 (무손실 복원 포함).
+        _backend = (os.getenv("RECEIVER_SPOOL_BACKEND", "memory")
+                    or "memory").strip().lower()
+        if _backend == "sqlite":
+            self.spool = Spool(spool_path, max_rows=max_rows)
+        else:
+            self.spool = MemorySpool(max_rows=max_rows, path=spool_path)
         ingest_url = (os.getenv("PRODUCT_INGEST_URL", "")
                       or os.getenv("OMNIVERSE_INGEST_URL", "")
                       or "http://127.0.0.1:3000/api/ingest")
@@ -266,6 +273,15 @@ class ReceiverComposition:
             await self._shutdown_locked()
 
     async def _shutdown_locked(self) -> None:
+        # 워커부터 정리: 새 수신을 막고 엔진 큐를 비운 뒤 싱크를 닫는다.
+        try:
+            self._finish_test1_engine()
+        except Exception:
+            pass
+        try:
+            self.stop_lanes()
+        except Exception:
+            pass
         task = getattr(self, "_summary_task", None)
         if task is not None:
             task.cancel()
@@ -414,6 +430,11 @@ class ReceiverComposition:
         eng = self.test1_engine
         if eng is None:
             return
+        if self.forwarder is not None:
+            try:
+                self.forwarder.detach_engine_worker()
+            except Exception:
+                pass
         self.test1_engine = None
         if self.forwarder is not None:
             try:
@@ -462,6 +483,10 @@ class ReceiverComposition:
         self.test1_engine = eng
         if self.forwarder is not None:
             self.forwarder.test1_engine = eng
+            try:
+                self.forwarder.attach_engine_worker()
+            except Exception:
+                pass
         stop = threading.Event()
         self._engine_stop = stop
 
