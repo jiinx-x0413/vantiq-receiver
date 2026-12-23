@@ -333,16 +333,20 @@ class MemorySpool:
             return self._pending_locked()
 
     def backup_to(self, dest) -> None:
-        """대기 행들을 JSONL로 백업한다 ({"kind","id","payload"} 한 줄씩)."""
+        """대기 행들을 JSONL로 백업한다 ({"kind","id","payload"} 한 줄씩).
+
+        페이로드는 이미 JSON 텍스트로 저장돼 있으므로 파싱 없이 그대로 쓴다
+        (수백만 행 백업이 시작 타임아웃 안에 끝나야 한다).
+        """
         with self._cond:
             snapshot = [(kind, rid, text)
                         for kind in _KINDS
                         for rid, text in self._rows[kind].items()]
-        with open(dest, "w", encoding="utf-8") as fh:
+        with open(dest, "w", encoding="utf-8", buffering=1024 * 1024) as fh:
+            write = fh.write
             for kind, rid, text in snapshot:
-                fh.write(json.dumps(
-                    {"kind": kind, "id": rid, "payload": json.loads(text)},
-                    ensure_ascii=False) + "\n")
+                write('{"kind": "%s", "id": %d, "payload": %s}\n'
+                      % (kind, rid, text))
 
     def clear_all(self) -> int:
         with self._cond:
