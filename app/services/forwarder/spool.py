@@ -194,6 +194,40 @@ class Spool:
         with self._cond:
             return self._db_rows + self._queued_rows
 
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def backup_to(self, dest) -> None:
+        """스풀 DB 전체를 dest 파일로 온라인 백업한다 (쓰기 스레드와 동시 실행 가능)."""
+        dest_conn = sqlite3.connect(str(dest))
+        try:
+            with self._read_lock:
+                self._read_conn.backup(dest_conn)
+        finally:
+            dest_conn.close()
+
+    def clear_all(self) -> int:
+        """스풀의 모든 행과 대기 중인 잡을 버린다. 버린 행 수를 돌려준다.
+
+        대기 중인 잡은 완료되지 않은 것으로 표시해 대기자를 깨운다.
+        호출자는 보통 백업(backup_to) 뒤에, 수신 lane이 멈춘 상태에서 부른다.
+        """
+        with self._cond:
+            dropped = list(self._queue)
+            self._queue.clear()
+            queued_rows = self._queued_rows
+            self._queued_rows = 0
+            self._write_conn.execute("DELETE FROM spool")
+            self._write_conn.commit()
+            deleted = self._db_rows
+            self._db_rows = 0
+            self._cond.notify_all()
+        for job in dropped:
+            job.ok = False
+            job.done.set()
+        return int(deleted + queued_rows)
+
     # -- lifecycle -------------------------------------------------------
     def close(self, timeout: float = 5.0) -> None:
         with self._cond:

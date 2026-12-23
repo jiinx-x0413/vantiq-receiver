@@ -104,6 +104,24 @@ def kafka_client_kind() -> str:
     return (os.getenv("KAFKA_CLIENT", "kafka-python") or "kafka-python").lower()
 
 
+def _kafka_start_at_end() -> bool:
+    """RECEIVER_KAFKA_START_OFFSET=end 이면 커밋 offset이 아닌 끝에서 시작한다.
+
+    기본(committed)은 크래시 시 커밋 지점부터 재개하는 무손실 방식이다.
+    end는 사양서 4.1의 방식(회차마다 끝 offset 할당)으로, 이전 회차의
+    브로커 백로그를 다시 읽지 않으려는 현장 단계용 토글이다.
+    """
+    return (os.getenv("RECEIVER_KAFKA_START_OFFSET", "committed")
+            or "committed").strip().lower() == "end"
+
+
+def _mqtt_clean_session() -> bool:
+    """RECEIVER_MQTT_CLEAN_SESSION=1 이면 새 세션으로 붙어 이전 회차의
+    브로커 세션 큐를 이어받지 않는다. 기본은 지속 세션(무손실)."""
+    return (os.getenv("RECEIVER_MQTT_CLEAN_SESSION", "")
+            or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 # --------------------------------------------------------------------------
 # Kafka lane (동기 스레드)
 # --------------------------------------------------------------------------
@@ -186,14 +204,15 @@ class KafkaLane:
             for tp in parts:
                 done = False
                 start_off = None
-                try:
-                    committed = consumer.committed(tp)
-                    if committed is not None and committed.offset >= 0:
-                        consumer.seek(tp, committed.offset)
-                        start_off = committed.offset
-                        done = True
-                except Exception:
-                    pass
+                if not _kafka_start_at_end():
+                    try:
+                        committed = consumer.committed(tp)
+                        if committed is not None and committed.offset >= 0:
+                            consumer.seek(tp, committed.offset)
+                            start_off = committed.offset
+                            done = True
+                    except Exception:
+                        pass
                 if not done:
                     try:
                         start_off = ends.get(tp, 0)
@@ -369,7 +388,8 @@ class KafkaLane:
             except Exception:
                 committed = {}
             for tp in parts:
-                start = committed.get((tp.topic, tp.partition), -1)
+                start = (-1 if _kafka_start_at_end()
+                         else committed.get((tp.topic, tp.partition), -1))
                 try:
                     if start is not None and start >= 0:
                         tp.offset = int(start)
@@ -583,6 +603,9 @@ class MqttLane:
         import paho.mqtt.client as mqtt
         # 고정 client id + persistent session: 브로커가 오프라인 중에도
         # QoS1 메시지를 세션 큐에 쌓아 재접속 시 재전송한다 (무손실).
+        # RECEIVER_MQTT_CLEAN_SESSION=1 이면 새 세션으로 붙어 이전 회차의
+        # 세션 큐를 이어받지 않는다.
+        clean = _mqtt_clean_session()
         cid = os.getenv("RECEIVER_MQTT_CLIENT_ID",
                         "vantiq-receiver-fwd-mqtt")
         # MQTT5 우선 (사용자 속성 run-id), 실패하면 v311 폴백
@@ -593,10 +616,10 @@ class MqttLane:
                 try:
                     client = mqtt.Client(
                         mqtt.CallbackAPIVersion.VERSION2, cid,
-                        protocol=proto, clean_session=False)
+                        protocol=proto, clean_session=clean)
                 except Exception:
                     client = mqtt.Client(cid, protocol=proto,
-                                         clean_session=False)
+                                         clean_session=clean)
                 return client, proto == getattr(mqtt, "MQTTv5", None)
             except Exception:
                 continue
@@ -623,7 +646,7 @@ class MqttLane:
         try:
             if _is_v5:
                 client.connect(self.host, self.port, keepalive=30,
-                               clean_start=False)
+                               clean_start=_mqtt_clean_session())
             else:
                 client.connect(self.host, self.port, keepalive=30)
         except TypeError:

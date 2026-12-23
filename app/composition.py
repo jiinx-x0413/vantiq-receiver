@@ -536,6 +536,45 @@ class ReceiverComposition:
         except Exception:
             _job()
 
+    def _maybe_clear_spool_on_run_start(self, run_id: str) -> None:
+        """RECEIVER_SPOOL_CLEAR_ON_RUN_START=1 이면 회차 시작 시 스풀을 백업하고 비운다.
+
+        이전 회차의 미전송 잔여물(주로 sim 다운으로 남은 행)이 새 회차의
+        수신을 막지 않게 하기 위한 현장용 토글이다. 기본값은 꺼짐(무손실 유지).
+        백업에 실패하면 지우지 않고 그대로 진행한다.
+        """
+        flag = str(os.getenv("RECEIVER_SPOOL_CLEAR_ON_RUN_START", "")
+                   or "").strip().lower()
+        if flag not in ("1", "true", "yes", "on"):
+            return
+        spool = self.spool
+        if spool is None:
+            return
+        try:
+            total = sum(int(v or 0) for v in spool.counts().values())
+        except Exception:
+            return
+        if total <= 0:
+            return
+        try:
+            import datetime as _dt
+            import re as _re
+
+            stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            safe_run = _re.sub(r"[^0-9A-Za-z_.-]+", "_", str(run_id or "norun"))
+            backup_path = Path(spool.path).with_name(
+                f"spool-backup-{safe_run}-{stamp}.db")
+            spool.backup_to(backup_path)
+        except Exception as exc:
+            log.warning("spool backup before clear failed; keeping spool: %s", exc)
+            return
+        try:
+            cleared = spool.clear_all()
+            log.info("spool cleared at run start: %d rows (backup: %s)",
+                     cleared, backup_path.name)
+        except Exception as exc:
+            log.warning("spool clear at run start failed (fail-open): %s", exc)
+
     # -- run 제어에서 호출 -------------------------------------------------
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
         from app.services.receiver2.broker_lanes import LaneManager
@@ -546,6 +585,10 @@ class ReceiverComposition:
         except Exception:
             pass
         self.lanes = None
+        try:
+            self._maybe_clear_spool_on_run_start(str(run_id or ""))
+        except Exception as exc:
+            log.warning("spool clear on run start failed (fail-open): %s", exc)
         self._open_log_sink(run_id)
         self._open_db_sink(run_id, int(test))
         try:
