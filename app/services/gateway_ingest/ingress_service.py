@@ -28,7 +28,7 @@ class SourceAdapter(Protocol):
 class GatewayIngressService:
     """Bounded single-queue ingress with relay-minted seq and dedup-before-seq."""
 
-    DEDUP_CAP = 200000
+    DEDUP_CAP = 1000000
 
     def __init__(
         self,

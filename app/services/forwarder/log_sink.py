@@ -45,7 +45,13 @@ class ReceiverLogSink:
         self._interval_s = max(float(interval_s or 1.0), 0.05)
         self._stop = threading.Event()
         self._thread: Any = None
+        # Seed deltas from the service snapshot so the first counts row
+        # of a run is a true 1s delta, not the process-lifetime total.
         self._prev: dict = {}
+        try:
+            self._prev = dict(service.snapshot_counters())
+        except Exception:
+            self._prev = {}
         self._prev_lock = threading.Lock()
 
     # -- record hooks (called by ForwardService) --------------------------
@@ -60,6 +66,75 @@ class ReceiverLogSink:
             row = dict(body) if isinstance(body, dict) else {"body": body}
             row["ReceivedAt"] = _utc_now_iso()
             self._writer.append("events.jsonl", row)
+        except Exception:
+            pass
+
+    def on_bundle(self, body) -> None:
+        """bundles.jsonl row (summarize parity with the reference PC5)."""
+        try:
+            if not isinstance(body, dict):
+                return
+            signals = body.get("Signals") or []
+            last_values = {}
+            sample_count = 0
+            for sig in signals if isinstance(signals, list) else []:
+                if not isinstance(sig, dict):
+                    continue
+                sid = str(sig.get("SignalId") or "")
+                last = sig.get("Last") if isinstance(
+                    sig.get("Last"), dict) else {}
+                last_values[sid] = [last.get("Value"),
+                                    last.get("SourceTimestamp")]
+                samples = sig.get("Samples") or []
+                if isinstance(samples, list):
+                    sample_count += len(samples)
+            late = body.get("Late") or []
+            period_start = body.get("PeriodStart")
+            period_end = body.get("PeriodEnd")
+            if not period_end and period_start:
+                try:
+                    import datetime as _dt
+                    ms = int(_dt.datetime.fromisoformat(
+                        str(period_start).replace("Z", "+00:00")
+                    ).timestamp() * 1000) + 1000
+                    period_end = _dt.datetime.fromtimestamp(
+                        ms / 1000, tz=_dt.timezone.utc).isoformat(
+                            timespec="milliseconds").replace("+00:00", "Z")
+                except Exception:
+                    period_end = period_start
+            row = {
+                "RunId": body.get("RunId"),
+                "EquipmentId": body.get("EquipmentId"),
+                "Seq": body.get("Seq"),
+                "PeriodStart": period_start,
+                "PeriodEnd": period_end,
+                "State": body.get("State"),
+                "SampleCount": (body.get("SampleCount")
+                                if isinstance(body.get("SampleCount"), int)
+                                else sample_count),
+                "LateCount": (body.get("LateCount")
+                              if isinstance(body.get("LateCount"), int)
+                              else (len(late) if isinstance(late, list)
+                                    else 0)),
+                "ClosedBy": body.get("ClosedBy"),
+                "BuiltAt": body.get("BuiltAt") or period_end,
+                "LastValues": last_values,
+                "ProcessedAt": _utc_now_iso(),
+                "ReceivedAt": _utc_now_iso(),
+            }
+            self._writer.append("bundles.jsonl", row)
+        except Exception:
+            pass
+
+    def on_bundle_dup(self, body) -> None:
+        try:
+            if not isinstance(body, dict):
+                return
+            row = {k: body.get(k) for k in
+                   ("MessageId", "RunId", "EquipmentId", "Seq",
+                    "PeriodStart")}
+            row["ReceivedAt"] = _utc_now_iso()
+            self._writer.append("bundles_dup.jsonl", row)
         except Exception:
             pass
 
@@ -103,11 +178,11 @@ class ReceiverLogSink:
             "Time": _utc_now_iso(),
             "Received": received,
             "Duplicates": delta("duplicates"),
-            "Late": 0,
+            "Late": delta("late"),
             "ParseErrors": delta("dlq"),
-            "OtherRun": 0,
+            "OtherRun": delta("other_run"),
             "SeqOutOfOrder": delta("seq_ooo"),
-            "BundleDuplicates": 0,
+            "BundleDuplicates": delta("bundle_duplicates"),
             "EventDuplicates": delta("event_duplicates"),
             "QueueLength": int(spool_counts.get("telemetry", 0)),
             "EventsQueue": int(spool_counts.get("event", 0)),

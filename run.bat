@@ -3,22 +3,18 @@ setlocal
 cd /d "%~dp0"
 
 REM ============================================================
-REM  5번 수신 프로그램 기동 (2차 시험, PC5 receiver)
-REM  Single port (default 8090) serving every route:
-REM    POST /api/v1/telemetry/<id>  test-1 REST (sender PC1 posts here)
-REM    POST /api/v1/report/<id>     test-2 REST (edge PC3 posts here)
-REM    POST /run/start|end, GET /status|/latest|/events (control+query)
-REM  Kafka/MQTT lanes start per-test on /run/start (fresh end-offset
-REM  assign). At boot only REST waits + /checks probing runs.
-REM  All settings come from .env (exported below into the environment).
-REM  For split firewall ports (8080/8081/8090) run instead:
-REM    .venv\Scripts\python.exe main.py
-REM  (same process, ports from configs/receiver2.json).
+REM  Receiver (5-hop relay) launcher.
+REM  main.py serve_all: one app on three ports.
+REM    8080  test1 REST /api/v1/telemetry/<id>   (PC1 sender)
+REM    8081  test2 REST /api/v1/report/<id>      (PC3 edge, keep-alive 65s)
+REM    8090  control /run/start|end, /status, /checks (127.0.0.1)
+REM  Kafka/MQTT lanes open per-test on /run/start.
+REM  Console log appends to results\receiver.log.
 REM ============================================================
 
 REM --- 0. venv check ---
-if not exist ".venv\Scripts\uvicorn.exe" (
-  echo [run] .venv\Scripts\uvicorn.exe not found.
+if not exist ".venv\Scripts\python.exe" (
+  echo [run] .venv\Scripts\python.exe not found.
   echo [run] Create it first:
   echo [run]   py -3.12 -m venv .venv
   echo [run]   .venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -36,21 +32,15 @@ for /f "usebackq eol=# tokens=1,* delims==" %%A in (".env") do (
   if not "%%A"=="" set "%%A=%%B"
 )
 
-REM --- 3. port (default 8090, .env PORT wins) ---
-if not defined PORT set "PORT=8090"
-
-REM --- 4. preflight summary ---
-echo [run] PORT=%PORT%  DATABASE=%DATABASE%  RULES_DIR=%RULES_DIR%
+REM --- 3. preflight summary ---
+if not defined RESULTS_DIR2 set "RESULTS_DIR2=./results"
+if not exist "results" mkdir "results"
+echo [run] REST test1=8080 test2=8081 control=8090 (configs/receiver2.json + .env)
+echo [run] PRODUCT_INGEST_URL=%PRODUCT_INGEST_URL%
 echo [run] SENDER=%SENDER%  EDGE=%EDGE%
-echo [run] QUESTDB_URL=%QUESTDB_URL%
-echo [run] PRODUCT_INGEST_URL=%PRODUCT_INGEST_URL%  OMNIVERSE_PUSH_ENABLED=%OMNIVERSE_PUSH_ENABLED%
-if not exist "data\rules2\rules2.yaml" (
-  if not exist "%RULES_DIR%\rules2.yaml" (
-    echo [run] ERROR: rules home missing. Check RULES_DIR=%RULES_DIR%
-    exit /b 1
-  )
-)
+echo [run] log file: results\receiver.log
+echo.
 
-REM --- 5. serve ---
-echo [run] uvicorn main:app --host 0.0.0.0 --port %PORT%
-.venv\Scripts\uvicorn.exe main:app --host 0.0.0.0 --port %PORT%
+REM --- 4. serve (3 ports, keep-alive 65s in main.py) ---
+echo [run] python -u main.py ^>^> results\receiver.log 2^>^&1
+.venv\Scripts\python.exe -u main.py >> "results\receiver.log" 2>&1

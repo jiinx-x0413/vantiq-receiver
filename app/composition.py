@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -93,10 +94,14 @@ class _DbSink:
 
 
 class ReceiverComposition:
-    def __init__(self, results_dir: str = "./results") -> None:
+    def __init__(self, results_dir: str = "") -> None:
         from app.services.receiver2.control import RunControl
 
-        self.control = RunControl(results_dir=results_dir)
+        env_dir = str(os.getenv("RESULTS_DIR2", "") or "").strip()
+        self.results_dir = str(results_dir or env_dir or "./results")
+        self.control = RunControl(results_dir=self.results_dir)
+        self._run_baseline: dict = {}
+        self.cpu_sampler = None
         self.forwarder = None  # startup 시 생성
         self.spool = None
         self.gateway_ingress = None
@@ -104,11 +109,20 @@ class ReceiverComposition:
         self.db_sink = None
         self.log_sink = None
         self._started = False
+        # serve_all runs lifespan on 3 server threads concurrently;
+        # serialize startup/shutdown so exactly one wins (a second
+        # Spool on the same DB dies with "database is locked" and
+        # silently kills that port's uvicorn).
+        self._lifecycle_lock = threading.Lock()
 
     async def startup(self) -> None:
-        if self._started:
-            return  # 3포트 serve_all에서 lifespan이 3번 돌므로 1회만
-        self._started = True
+        with self._lifecycle_lock:
+            if self._started:
+                return  # 3포트 serve_all에서 lifespan이 3번 돌므로 1회만
+            self._started = True
+            await self._startup_locked()
+
+    async def _startup_locked(self) -> None:
         # plan_hash 결선 (422 PlanHashMismatch용, 11.1절)
         try:
             import json as _json
@@ -125,7 +139,7 @@ class ReceiverComposition:
         from app.services.forwarder.spool import Spool
 
         spool_path = os.getenv("RECEIVER_SPOOL_PATH",
-                               str(Path("./results") / "spool.db"))
+                               str(Path(self.results_dir) / "spool.db"))
         Path(spool_path).parent.mkdir(parents=True, exist_ok=True)
         try:
             max_rows = int(os.getenv("RECEIVER_SPOOL_MAX_ROWS",
@@ -224,6 +238,13 @@ class ReceiverComposition:
         self.forwarder.submit_signal(body, headers, protocol)
 
     async def shutdown(self) -> None:
+        with self._lifecycle_lock:
+            if not self._started:
+                return
+            self._started = False
+            await self._shutdown_locked()
+
+    async def _shutdown_locked(self) -> None:
         task = getattr(self, "_summary_task", None)
         if task is not None:
             task.cancel()
@@ -283,12 +304,27 @@ class ReceiverComposition:
                     os.getenv("RECEIVER_COUNTS_INTERVAL_S", "1.0") or 1.0)
             except Exception:
                 interval_s = 1.0
-            run_dir = Path("./results") / (run_id or "nostart")
+            if run_id:
+                run_name = run_id
+            else:
+                import datetime as _dt
+                run_name = "nostart-" + _dt.datetime.now().strftime(
+                    "%Y%m%d-%H%M%S")
+            run_dir = Path(self.results_dir) / run_name
             sink = ReceiverLogSink(run_dir, self.forwarder, self.spool,
                                    interval_s=interval_s)
             sink.start()
             self.log_sink = sink
             self.forwarder.log_sink = sink
+            # cpu.jsonl (2s cadence) rides the same record writer.
+            try:
+                from app.services.receiver2.cpu_sampler import CpuSampler
+                sampler = CpuSampler(sink._writer)
+                sampler.start()
+                self.cpu_sampler = sampler
+            except Exception as exc:
+                log.warning("cpu sampler disabled (fail-open): %s", exc)
+                self.cpu_sampler = None
         except Exception as exc:
             log.warning("log sink disabled (fail-open): %s", exc)
             self.log_sink = None
@@ -296,6 +332,12 @@ class ReceiverComposition:
                 self.forwarder.log_sink = None
 
     def _close_log_sink(self) -> None:
+        sampler, self.cpu_sampler = self.cpu_sampler, None
+        if sampler is not None:
+            try:
+                sampler.stop()
+            except Exception:
+                pass
         sink, self.log_sink = self.log_sink, None
         if self.forwarder is not None:
             self.forwarder.log_sink = None
@@ -314,7 +356,7 @@ class ReceiverComposition:
             from app.services.receiver2.load_manager import LoadManager
             from app.services.receiver2.record_writer import RecordWriter
 
-            run_dir = Path("./results") / (run_id or "norun")
+            run_dir = Path(self.results_dir) / (run_id or "norun")
             writer = RecordWriter(run_dir)
             writer.start()
             lm = LoadManager(record_writer=writer, run_id=run_id,
@@ -343,7 +385,57 @@ class ReceiverComposition:
     def close_run(self) -> None:
         """run 종료: DB 싱크 flush/stop + 기록을 nostart로 복귀."""
         self._close_db_sink()
+        if self.forwarder is not None:
+            self.forwarder.current_run_id = ""
         self._open_log_sink(None)
+
+    def run_totals(self) -> dict:
+        """Spec-shaped per-run Totals (delta since open_run baseline)."""
+        base = self._run_baseline or {}
+        snap: dict = {}
+        try:
+            snap = self.forwarder.snapshot_counters() if self.forwarder else {}
+        except Exception:
+            snap = {}
+        proto_base = base.get("received_by_protocol") or {}
+        proto_now = snap.get("received_by_protocol") or {}
+
+        def delta(key: str) -> int:
+            try:
+                return int(snap.get(key, 0) or 0) - int(base.get(key, 0) or 0)
+            except Exception:
+                return 0
+
+        return {
+            "Received": {
+                name: int(proto_now.get(name, 0) or 0)
+                - int(proto_base.get(name, 0) or 0)
+                for name in ("Kafka", "MQTT", "REST")
+            },
+            "Duplicates": delta("duplicates"),
+            "Late": delta("late"),
+            "ParseErrors": delta("dlq"),
+            "OtherRun": delta("other_run"),
+            "SeqOutOfOrder": delta("seq_ooo"),
+            "BundleDuplicates": delta("bundle_duplicates"),
+            "EventDuplicates": delta("event_duplicates"),
+        }
+
+    def collect_evidence(self, run_id: str) -> None:
+        """Best-effort: bundle sim evidence into the run folder (async)."""
+        def _job() -> None:
+            try:
+                from app.services.receiver2.collector import collect_run
+                collect_run(run_id, Path(self.results_dir))
+            except Exception as exc:
+                log.warning("evidence collect failed (fail-open): %s", exc)
+
+        try:
+            import threading as _th
+            _th.Thread(target=_job, daemon=True,
+                       name="evidence-collector").start()
+        except Exception:
+            _job()
 
     # -- run 제어에서 호출 -------------------------------------------------
     def open_run(self, run_id: str, test: int, body: dict | None = None) -> Any:
@@ -357,6 +449,11 @@ class ReceiverComposition:
         self.lanes = None
         self._open_log_sink(run_id)
         self._open_db_sink(run_id, int(test))
+        try:
+            self.forwarder.current_run_id = str(run_id or "")
+            self._run_baseline = self.forwarder.snapshot_counters()
+        except Exception:
+            self._run_baseline = {}
         try:
             self.lanes = LaneManager(self.forwarder)
             self.lanes.start(int(test))
@@ -409,10 +506,18 @@ class ReceiverComposition:
                 "totals": totals}
 
 
+_composition_lock = threading.Lock()
+
+
 def get_composition() -> ReceiverComposition:
+    # Double-checked locking: serve_all threads race here at boot;
+    # without it each racing thread keeps its own instance (own
+    # spool/forwarder) and ports diverge silently.
     global _composition
     if _composition is None:
-        _composition = ReceiverComposition()
+        with _composition_lock:
+            if _composition is None:
+                _composition = ReceiverComposition()
     return _composition
 
 

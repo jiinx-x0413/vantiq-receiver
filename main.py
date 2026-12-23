@@ -159,7 +159,11 @@ def serve_all() -> None:
             seen.append((host, port))
     servers = []
     for host, port in seen:
-        cfg = _uv.Config(app, host=host, port=port, log_level="warning")
+        # keep-alive 65s: PC3(Vantiq)는 최대 64개 연결을 재사용하며
+        # 유휴 5초(uvicorn 기본값) 절단 시 매 요청이 새 연결이 되어
+        # 3초 응답제한을 넘길 수 있다 (자기점검 목록 6.1 권고).
+        cfg = _uv.Config(app, host=host, port=port, log_level="warning",
+                         timeout_keep_alive=65)
         servers.append(_uv.Server(cfg))
     threads = []
     for srv in servers:

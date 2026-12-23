@@ -39,6 +39,13 @@ def run_start(body: dict):
         except Exception:
             ready = {"ready": False}
         if not ready.get("ready"):
+            # Roll the run back so a retry is not stuck at 409.
+            try:
+                get_composition().stop_lanes()
+                get_composition().close_run()
+                _control().state = "Idle"
+            except Exception:
+                pass
             return JSONResponse(status_code=503, content={
                 "Ready": False, "lanes": ready,
                 "Error": "NotReady",
@@ -92,12 +99,19 @@ def run_end(body: dict):
         comp.close_run()  # DB 싱크 flush/stop (활성 시에만; fail-open)
     except Exception:
         pass
-    totals = {}
-    fwd = _forwarder()
-    if fwd is not None:
-        totals = fwd.stats()
+    try:
+        totals = comp.run_totals()
+    except Exception:
+        totals = {}
+    run_id = _control().run_id
     out = _control().end(body, totals=totals)
     status = out.pop("status", 200)
+    if status == 200 and run_id:
+        # Fold sim evidence into <RunId>/evidence (best-effort, async).
+        try:
+            comp.collect_evidence(run_id)
+        except Exception:
+            pass
     return JSONResponse(status_code=status, content=out)
 
 

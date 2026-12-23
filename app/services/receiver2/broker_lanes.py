@@ -17,10 +17,30 @@ Ready (11.1절): Kafka=offset 할당 완료, MQTT=SUBACK 수신, REST=상시 Tru
 from __future__ import annotations
 
 import json
+import logging
 import os
+import queue
 import threading
 import time
 import uuid
+
+log = logging.getLogger("receiver.lanes")
+
+
+def _advance_offset(last_ok: dict, blocked: set, key, offset, ok: bool) -> None:
+    """Contiguous per-partition commit cursor (pure, unit-testable).
+
+    Once a record in a partition fails, no later record in that
+    partition may advance the committed offset past it in this batch
+    (they are still processed; the redelivery the lagging offset
+    causes is deduped downstream by message_id).
+    """
+    if key in blocked:
+        return
+    if ok:
+        last_ok[key] = offset
+    else:
+        blocked.add(key)
 
 
 def _utc_now_iso() -> str:
@@ -55,6 +75,11 @@ def spec_zones() -> list:
         for spec in (cfg.get("equipment", {}) or {}).values():
             if not isinstance(spec, dict):
                 continue
+            # Only Kafka-served zones get Kafka topics (15 of 24 catalog
+            # zones; the rest are MQTT/REST-only units). Mirrors
+            # gateway_ingest.config.load_gateway_routes.
+            if spec.get("protocol") != "Kafka":
+                continue
             for zone in spec.get("zones", []) or []:
                 zones.add(str(zone).lower())
         if zones:
@@ -88,10 +113,12 @@ class KafkaLane:
     def __init__(self, host: str, topics: list, on_record,
                  discover_partitions: bool = False,
                  poll_s: float = 0.5, batch_n: int = 1000,
-                 name: str = "kafka") -> None:
+                 name: str = "kafka", on_parse_error=None) -> None:
         self.host = host
         self.topics = list(topics)
         self._cb = on_record
+        self._on_parse_error = on_parse_error
+        self._last_poll_error_log = 0.0
         self._discover = discover_partitions
         self._poll_s = poll_s
         self._batch_n = batch_n
@@ -118,8 +145,10 @@ class KafkaLane:
                 self._run_confluent()
             else:
                 self._run_kafka_python()
-        except Exception:
+        except Exception as exc:
             self.errors += 1
+            log.error("kafka lane %s died: %s: %s", self.name,
+                      type(exc).__name__, exc, exc_info=True)
 
     # -- kafka-python --
     def _run_kafka_python(self) -> None:
@@ -153,36 +182,53 @@ class KafkaLane:
                 ends = {}
             for tp in parts:
                 done = False
+                start_off = None
                 try:
                     committed = consumer.committed(tp)
                     if committed is not None and committed.offset >= 0:
                         consumer.seek(tp, committed.offset)
+                        start_off = committed.offset
                         done = True
                 except Exception:
                     pass
                 if not done:
                     try:
-                        consumer.seek(tp, ends.get(tp, 0))
+                        start_off = ends.get(tp, 0)
+                        consumer.seek(tp, start_off)
                     except Exception:
                         continue
+                # 시작 로그: partition별 시작 offset (자기점검 2.1/2.4 증거)
+                log.info("kafka lane %s start %s/%s offset=%s",
+                         self.name, tp.topic, tp.partition, start_off)
             self.ready.set()
+            log.info("kafka lane %s ready (%d partitions)", self.name,
+                     len(parts))
             while not self._stop.is_set():
                 try:
                     batch = consumer.poll(
                         timeout_ms=int(self._poll_s * 1000) or 500,
                         max_records=self._batch_n)
-                except Exception:
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._last_poll_error_log > 30.0:
+                        self._last_poll_error_log = now
+                        self.errors += 1
+                        log.warning("kafka lane %s poll error (throttled): %s: %s",
+                                    self.name, type(exc).__name__, exc)
                     time.sleep(1.0)
                     continue
                 if not batch:
                     continue
                 last_ok: dict = {}
+                blocked: set = set()
                 for records in batch.values():
                     for rec in records:
                         if self._stop.is_set():
                             break
-                        if self._handle_kafka_python(rec):
-                            last_ok[(rec.topic, rec.partition)] = rec.offset
+                        ok = self._handle_kafka_python(rec)
+                        _advance_offset(
+                            last_ok, blocked,
+                            (rec.topic, rec.partition), rec.offset, ok)
                 self._commit_kafka_python(consumer, last_ok)
         finally:
             try:
@@ -226,7 +272,20 @@ class KafkaLane:
                     continue
             body = _parse_json_bytes(getattr(rec, "value", b""))
             if body is None:
-                return False
+                # Poison record: DLQ-record it (evidence preserved) and
+                # consume it so the offset can advance past it cleanly.
+                self.errors += 1
+                log.warning("kafka lane %s unparseable record %s/%s@%s (dlq)",
+                            self.name, topic, getattr(rec, "partition", "?"),
+                            getattr(rec, "offset", "?"))
+                if self._on_parse_error is not None:
+                    try:
+                        self._on_parse_error(
+                            topic, getattr(rec, "value", b""),
+                            "unparseable JSON record")
+                    except Exception:
+                        pass
+                return True
             self.received += 1
             _ts = getattr(rec, "timestamp", None)
             _sent_ms = _ts[1] if isinstance(_ts, tuple) else _ts
@@ -236,8 +295,10 @@ class KafkaLane:
                                   "partition": getattr(rec, "partition"),
                                   "offset": getattr(rec, "offset"),
                                   "sent_at_ms": _sent_ms}))
-        except Exception:
+        except Exception as exc:
             self.errors += 1
+            log.warning("kafka lane %s record handling failed (offset held): %s: %s",
+                        self.name, type(exc).__name__, exc)
             return False
 
     # -- confluent-kafka --
@@ -275,17 +336,29 @@ class KafkaLane:
                     else:
                         _low, high = consumer.get_watermark_offsets(
                             tp, timeout=5.0)
+                        start = high
                         consumer.seek(tp, high)
+                    log.info("kafka lane %s start %s/%s offset=%s",
+                             self.name, tp.topic, tp.partition, start)
                 except Exception:
                     continue
             self.ready.set()
+            log.info("kafka lane %s ready (%d partitions)", self.name,
+                     len(parts))
             while not self._stop.is_set():
                 try:
                     msgs = consumer.consume(self._batch_n, self._poll_s)
-                except Exception:
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._last_poll_error_log > 30.0:
+                        self._last_poll_error_log = now
+                        self.errors += 1
+                        log.warning("kafka lane %s consume error (throttled): %s: %s",
+                                    self.name, type(exc).__name__, exc)
                     time.sleep(1.0)
                     continue
                 last_ok: dict = {}
+                blocked: set = set()
                 for m in msgs or []:
                     if m is None:
                         continue
@@ -294,11 +367,13 @@ class KafkaLane:
                             continue
                     except Exception:
                         pass
-                    if self._handle_confluent(m):
-                        try:
-                            last_ok[(m.topic(), m.partition())] = m.offset()
-                        except Exception:
-                            pass
+                    ok = self._handle_confluent(m)
+                    try:
+                        _advance_offset(last_ok, blocked,
+                                        (m.topic(), m.partition()),
+                                        m.offset(), ok)
+                    except Exception:
+                        pass
                 self._commit_confluent(consumer, last_ok)
         finally:
             try:
@@ -338,7 +413,16 @@ class KafkaLane:
                     key = str(key)
             body = _parse_json_bytes(m.value())
             if body is None:
-                return False
+                self.errors += 1
+                log.warning("kafka lane %s unparseable record %s/%s@%s (dlq)",
+                            self.name, m.topic(), m.partition(), m.offset())
+                if self._on_parse_error is not None:
+                    try:
+                        self._on_parse_error(
+                            m.topic(), m.value(), "unparseable JSON record")
+                    except Exception:
+                        pass
+                return True
             topic = m.topic()
             if isinstance(topic, (bytes, bytearray)):
                 topic = topic.decode("utf-8", "ignore")
@@ -353,8 +437,10 @@ class KafkaLane:
                                   "partition": m.partition(),
                                   "offset": m.offset(),
                                   "sent_at_ms": _sent_ms}))
-        except Exception:
+        except Exception as exc:
             self.errors += 1
+            log.warning("kafka lane %s record handling failed (offset held): %s: %s",
+                        self.name, type(exc).__name__, exc)
             return False
 
 
@@ -363,11 +449,12 @@ class KafkaLane:
 # --------------------------------------------------------------------------
 class MqttLane:
     def __init__(self, host: str, port: int, topic_filter: str, on_record,
-                 name: str = "mqtt") -> None:
+                 name: str = "mqtt", on_parse_error=None) -> None:
         self.host = host
         self.port = port
         self.filter = topic_filter
         self._cb = on_record
+        self._on_parse_error = on_parse_error
         self.name = name
         self.ready = threading.Event()
         self.received = 0
@@ -375,8 +462,17 @@ class MqttLane:
         self._stop = threading.Event()
         self._client = None
         self._sub_mid = None
+        # paho network thread must never block on spool commit: the
+        # callback only enqueues; a worker thread owns cb+spool.
+        self._inbox: queue.Queue = queue.Queue(maxsize=10000)
+        self._worker = None
+        self.dropped_queue_full = 0
 
     def start(self) -> None:
+        self._worker = threading.Thread(
+            target=self._worker_loop, daemon=True,
+            name=f"lane-{self.name}-worker")
+        self._worker.start()
         threading.Thread(target=self._run, daemon=True,
                          name=f"lane-{self.name}").start()
 
@@ -387,6 +483,35 @@ class MqttLane:
                 self._client.disconnect()
         except Exception:
             pass
+        try:
+            if self._worker is not None:
+                self._worker.join(timeout=max(float(timeout or 0.0), 0.0))
+        except Exception:
+            pass
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set() or not self._inbox.empty():
+            try:
+                rec = self._inbox.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self._cb(rec)
+            except Exception as exc:
+                self.errors += 1
+                log.warning("mqtt lane %s record handling failed: %s: %s",
+                            self.name, type(exc).__name__, exc)
+            finally:
+                done = rec.get("_done") if isinstance(rec, dict) else None
+                if done is not None:
+                    try:
+                        done.set()
+                    except Exception:
+                        pass
+                try:
+                    self._inbox.task_done()
+                except Exception:
+                    pass
 
     def _make_client(self):
         import paho.mqtt.client as mqtt
@@ -415,8 +540,10 @@ class MqttLane:
         while not self._stop.is_set():
             try:
                 self._run_once()
-            except Exception:
+            except Exception as exc:
                 self.errors += 1
+                log.warning("mqtt lane %s connection loop failed (retrying): %s: %s",
+                            self.name, type(exc).__name__, exc)
             if not self._stop.is_set():
                 time.sleep(3.0)  # 재접속 백오프 (판단·채점과 무관)
 
@@ -449,6 +576,8 @@ class MqttLane:
         # SUBACK 확인 (11.1절 Ready 조건)
         if self._sub_mid is None or mid == self._sub_mid:
             self.ready.set()
+            log.info("mqtt lane %s SUBACK ok (filter=%s)",
+                     self.name, self.filter)
 
     def _on_disconnect(self, client, userdata, *args) -> None:
         self.ready.clear()
@@ -472,12 +601,40 @@ class MqttLane:
                         continue
             body = _parse_json_bytes(msg.payload)
             if body is None:
+                self.errors += 1
+                log.warning("mqtt lane %s unparseable message on %s (dlq)",
+                            self.name, topic)
+                if self._on_parse_error is not None:
+                    try:
+                        self._on_parse_error(
+                            topic, msg.payload, "unparseable JSON message")
+                    except Exception:
+                        pass
                 return
             self.received += 1
-            self._cb({"transport": "mqtt", "topic": topic, "key": None,
-                      "headers": props, "body": body})
-        except Exception:
+            done = threading.Event()
+            rec = {"transport": "mqtt", "topic": topic, "key": None,
+                   "headers": props, "body": body, "_done": done}
+            # Worker owns spool commit; this thread waits for it (bounded
+            # well under the 30s keepalive) so QoS1 PUBACK still follows
+            # durable spool in the normal path.
+            while not self._stop.is_set():
+                try:
+                    self._inbox.put(rec, timeout=1.0)
+                    break
+                except queue.Full:
+                    self.dropped_queue_full += 1
+                    log.warning("mqtt lane %s inbox full, holding callback",
+                                self.name)
+                    continue
+            if not done.wait(timeout=25.0):
+                log.warning(
+                    "mqtt lane %s spool wait timed out on %s; PUBACK "
+                    "proceeding (message remains queued)", self.name, topic)
+        except Exception as exc:
             self.errors += 1
+            log.warning("mqtt lane %s message callback failed: %s: %s",
+                        self.name, type(exc).__name__, exc)
 
 
 # --------------------------------------------------------------------------
@@ -504,6 +661,23 @@ class LaneManager:
         self._touch = activity_cb or (lambda: None)
         self._lanes: list = []
         self.test: int | None = None
+        self.mqtt_dropped_topic = 0
+
+    def _on_parse_record(self, topic, raw, reason) -> None:
+        """Poison broker record -> forwarder DLQ evidence (counted)."""
+        try:
+            t = str(topic or "")
+            if t == EVENTS_TOPIC or "events" in t:
+                kind = "event"
+            elif self.test == 2:
+                kind = "report"
+            else:
+                kind = "signal"
+            note = getattr(self._fwd, "note_dlq", None)
+            if callable(note):
+                note(kind, raw, str(reason or "unparseable"))
+        except Exception:
+            pass
 
     # -- framing: broker 기록 → forwarder 제출 (스풀 durable까지 블로킹) --
     def _cb_telemetry(self, rec: dict) -> bool:
@@ -552,7 +726,11 @@ class LaneManager:
 
     def _cb_mqtt(self, rec: dict, test: int) -> bool:
         if not self._mqtt_topic_ok(str(rec.get("topic", ""))):
-            return True  # 소비한 것으로 간주 (라우팅 불가 토픽은 버림)
+            # 소비한 것으로 간주하되 버린 사실을 센다 (무로그 drop 금지)
+            self.mqtt_dropped_topic += 1
+            log.warning("mqtt lane dropped unroutable topic %s (counted)",
+                        rec.get("topic"))
+            return True
         if test == 1:
             return self._cb_telemetry(rec)
         return self._cb_report_or_event(rec)
@@ -565,27 +743,34 @@ class LaneManager:
             sender = os.getenv("SENDER", "192.168.0.11")
             self._lanes = [
                 KafkaLane(f"{sender}:9092", telemetry_topics(),
-                          self._cb_telemetry, name="t1-kafka"),
+                          self._cb_telemetry, name="t1-kafka",
+                          on_parse_error=self._on_parse_record),
                 MqttLane(*_split_host(os.getenv("MQTT_BROKER_URL",
                                                 f"{sender}:1883"), 1883),
                          "fab/#", lambda r: self._cb_mqtt(r, 1),
-                         name="t1-mqtt"),
+                         name="t1-mqtt",
+                         on_parse_error=self._on_parse_record),
             ]
         else:
             edge = os.getenv("EDGE", "192.168.0.13")
             topics = report_topics() + [EVENTS_TOPIC]
             self._lanes = [
                 KafkaLane(f"{edge}:9092", topics, self._cb_report_or_event,
-                          discover_partitions=True, name="t2-kafka"),
+                          discover_partitions=True, name="t2-kafka",
+                          on_parse_error=self._on_parse_record),
                 MqttLane(*_split_host(os.getenv("VANTIQ_MQTT_BROKER_URL",
                                                 f"{edge}:1883"), 1883),
                          "rep/#", lambda r: self._cb_mqtt(r, 2),
-                         name="t2-mqtt"),
+                         name="t2-mqtt",
+                         on_parse_error=self._on_parse_record),
             ]
         for lane in self._lanes:
             try:
                 lane.start()
-            except Exception:
+            except Exception as exc:
+                log.error("lane %s start failed: %s: %s",
+                          getattr(lane, "name", "?"),
+                          type(exc).__name__, exc)
                 continue
 
     def stop(self) -> None:
@@ -604,8 +789,12 @@ class LaneManager:
         while time.monotonic() < deadline:
             klanes = [l for l in self._lanes if isinstance(l, KafkaLane)]
             mlanes = [l for l in self._lanes if isinstance(l, MqttLane)]
-            kafka_ok = all(l.ready.is_set() for l in klanes) if klanes else True
-            mqtt_ok = all(l.ready.is_set() for l in mlanes) if mlanes else True
+            if not klanes or not mlanes:
+                # No lanes (start failed / stopped): never vacuously ready.
+                return {"kafka": False, "mqtt": False, "rest": True,
+                        "ready": False}
+            kafka_ok = all(l.ready.is_set() for l in klanes)
+            mqtt_ok = all(l.ready.is_set() for l in mlanes)
             if kafka_ok and mqtt_ok:
                 break
             time.sleep(0.2)
@@ -621,5 +810,9 @@ class LaneManager:
                 ready = False
             out[getattr(l, "name", "?")] = {
                 "received": getattr(l, "received", 0),
-                "errors": getattr(l, "errors", 0), "ready": ready}
+                "errors": getattr(l, "errors", 0), "ready": ready,
+                "dropped_topic": int(getattr(l, "mqtt_dropped_topic", 0)
+                                     if isinstance(l, MqttLane) else 0),
+                "queue_full": int(getattr(l, "dropped_queue_full", 0) or 0)}
+        out["_mqtt_dropped_topic"] = self.mqtt_dropped_topic
         return out

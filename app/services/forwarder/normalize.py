@@ -117,6 +117,19 @@ def reading_to_message(reading: Any,
         return None
 
 
+import re as _re
+
+_SIGNAL_ID_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_MAX_UNIT_LEN = 32
+
+
+def _report_value_ok(value: Any) -> bool:
+    # Mirrors the sim ingest rejection that would poison a whole batch
+    # (null value / bad signal id / overlong unit): DLQ the report here
+    # instead of forwarding a batch the sim will 400 forever.
+    return value is not None
+
+
 def report_to_messages(body: Any,
                        next_seq: Callable[[str, str], int]) -> Optional[list]:
     """fab report -> one ingest message per sample (nothing collapsed)."""
@@ -138,7 +151,9 @@ def report_to_messages(body: Any,
                 return None
             signal_id = str(sig.get("SignalId") or "")
             unit = str(sig.get("Unit") or "")
-            if not signal_id:
+            if not signal_id or not _SIGNAL_ID_RE.match(signal_id):
+                return None
+            if len(unit) > _MAX_UNIT_LEN:
                 return None
             samples = sig.get("Samples") or []
             for idx, pair in enumerate(samples):
@@ -146,6 +161,8 @@ def report_to_messages(body: Any,
                     return None
                 offset, value = pair[0], pair[1]
                 if type(offset) is not int or not 0 <= offset < 1000:
+                    return None
+                if not _report_value_ok(value):
                     return None
                 out.append({
                     "message_id": f"{message_id}:{signal_id}:{offset}",
@@ -165,7 +182,9 @@ def report_to_messages(body: Any,
                 return None
             signal_id = str(late.get("SignalId") or "")
             ts = str(late.get("SourceTimestamp") or "")
-            if not signal_id or _parse_ms(ts) is None:
+            if (not signal_id or not _SIGNAL_ID_RE.match(signal_id)
+                    or _parse_ms(ts) is None
+                    or not _report_value_ok(late.get("Value"))):
                 return None
             out.append({
                 "message_id": f"{message_id}:{signal_id}:late:{idx}",

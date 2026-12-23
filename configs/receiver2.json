@@ -12,5 +12,5 @@
   "record_batch": 1000,
   "record_flush_s": 0.2,
   "end_drain_quiet_s": 5,
-  "plan_hash": "40239f17ee1f193ae4abdc8d1af0c2e310666c50ea40dc6cc0a6af77e5a30496"
+  "plan_hash": "214d63976c80f71049562cf38155edc6017ba6294b633f3417d0abec850e1853"
 }

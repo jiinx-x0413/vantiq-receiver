@@ -27,8 +27,13 @@
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 copy .env.example .env
-.venv\Scripts\python.exe main.py
+run.bat
 ```
+
+`run.bat`은 `main.py`를 실행해 8080(시험1 REST)·8081(시험2 REST,
+keep-alive 65s)·8090(제어)을 한 번에 열고 로그를 `results\receiver.log`에
+남깁니다. Kafka/MQTT lane은 시험창의 `/run/start` 때 시험별로 열립니다.
+현장은 `docs/runbook-field.md` 참조.
 
 `.env`는 경로·비밀·포트만, 수치는 `configs/receiver2.json` (config-driven 유지).
 

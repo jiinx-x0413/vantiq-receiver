@@ -104,9 +104,12 @@ class CpuSampler:
             if self._record is None:
                 continue
             try:
-                import time as _t
+                import datetime as _dt
+                _now = _dt.datetime.now(_dt.timezone.utc)
+                _stamp = _now.strftime("%Y-%m-%dT%H:%M:%S.") + \
+                    f"{_now.microsecond // 1000:03d}Z"
                 self._record.append("cpu.jsonl", {
-                    "Time": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()),
+                    "Time": _stamp,
                     "Cores": self._cores,
                     "Receiver": {"CpuPct": pct, "MemMB": mem},
                     "Omniverse": {"CpuPct": None, "MemMB": None},

@@ -83,8 +83,15 @@ class ForwardService:
         self._duplicates = 0
         self._seq_ooo = 0
         self._event_duplicates = 0
+        self._late = 0
+        self._other_run = 0
+        self._bundle_duplicates = 0
+        # Set by composition per run ("" = no gating, nostart accepts all).
+        self.current_run_id: str = ""
         self._seen_msg_ids: dict = {}
         self._seen_event_ids: dict = {}
+        self._seen_bundle_ids: dict = {}
+        self._bundle_last_seq: dict = {}
         self._last_source_ts: dict = {}
         self._last_arrival_ms: dict = {}
         self._max_gap_window: dict = {}
@@ -156,7 +163,7 @@ class ForwardService:
                         self._duplicates += 1
                     else:
                         self._seen_msg_ids[mid] = True
-                        if len(self._seen_msg_ids) > 200_000:
+                        if len(self._seen_msg_ids) > 1_000_000:
                             self._seen_msg_ids.pop(
                                 next(iter(self._seen_msg_ids)))
                 key = (str(msg.get("equipment_id") or ""),
@@ -200,6 +207,9 @@ class ForwardService:
                 },
                 "duplicates": int(self._duplicates),
                 "seq_ooo": int(self._seq_ooo),
+                "late": int(self._late),
+                "other_run": int(self._other_run),
+                "bundle_duplicates": int(self._bundle_duplicates),
                 "event_duplicates": int(self._event_duplicates),
                 "dlq": int(self.dlq),
                 "sent_telemetry": int(self.sent_telemetry),
@@ -222,6 +232,40 @@ class ForwardService:
         except Exception:
             pass
 
+    def note_dlq(self, kind: str, body, reason: str = "unmappable") -> None:
+        """Count + record one poison input (broker parse failures)."""
+        with self._counter_lock:
+            self.dlq += 1
+        log.warning("forwarder dlq: %s (%s)", kind, reason)
+        self._log_error(kind, body, reason)
+
+    # -- run gating (OtherRun: count + drop, never forward) ---------------
+    @staticmethod
+    def _run_id_of(body, headers=None) -> str:
+        try:
+            for key, value in (headers or {}).items():
+                if str(key).lower() in ("run-id", "x-run-id") and value:
+                    return str(value)
+        except Exception:
+            pass
+        try:
+            if isinstance(body, dict) and body.get("RunId"):
+                return str(body["RunId"])
+        except Exception:
+            pass
+        return ""
+
+    def _is_other_run(self, run_id: str) -> bool:
+        current = str(self.current_run_id or "")
+        if not current or not run_id or str(run_id) == current:
+            return False
+        with self._counter_lock:
+            self._other_run += 1
+        log.log(logging.DEBUG,
+                "forwarder: other-run message dropped (run=%s current=%s)",
+                run_id, current)
+        return True
+
     # -- submit side (lanes / REST) ---------------------------------------
     def _sink_call(self, hook: str, *args) -> None:
         sink = self.db_sink
@@ -242,6 +286,8 @@ class ForwardService:
             self._log_error("signal", body)
             return True  # consumed deliberately (counted), never wedges lane
         self._track_message(msg, protocol)
+        if self._is_other_run(self._run_id_of(body, headers)):
+            return True  # counted (Received + OtherRun), never forwarded
         self._record_arrival({
             "MessageId": str((body or {}).get("MessageId") or
                              msg.get("message_id") or ""),
@@ -298,6 +344,48 @@ class ForwardService:
             protocol)
         for msg in messages:
             self._track_message(msg, protocol, count_received=False)
+        # Late samples (report Late[] -> ":late:" message ids).
+        n_late = sum(1 for m in messages
+                     if ":late:" in str(m.get("message_id") or ""))
+        if n_late:
+            with self._counter_lock:
+                self._late += n_late
+        # Bundle sequence order (per equipment, spec SeqOutOfOrder).
+        try:
+            seq_v = body.get("Seq")
+            if type(seq_v) is int:
+                equip = str(body.get("EquipmentId") or "")
+                last_seq = self._bundle_last_seq.get(equip)
+                if last_seq is not None and seq_v <= last_seq:
+                    with self._counter_lock:
+                        self._seq_ooo += 1
+                if last_seq is None or seq_v > last_seq:
+                    self._bundle_last_seq[equip] = seq_v
+        except Exception:
+            pass
+        if self._is_other_run(self._run_id_of(body, headers)):
+            return True  # counted (Received + OtherRun), never forwarded
+        # Duplicate bundle (same MessageId): record + count, do not
+        # forward again (sim dedup is the safety net beyond this window).
+        bundle_mid = str(body.get("MessageId") or "")
+        if bundle_mid:
+            with self._counter_lock:
+                is_dup = bundle_mid in self._seen_bundle_ids
+                if is_dup:
+                    self._bundle_duplicates += 1
+                else:
+                    self._seen_bundle_ids[bundle_mid] = True
+                    if len(self._seen_bundle_ids) > 1_000_000:
+                        self._seen_bundle_ids.pop(
+                            next(iter(self._seen_bundle_ids)))
+            if is_dup:
+                sink = self.log_sink
+                if sink is not None:
+                    try:
+                        sink.on_bundle_dup(body)
+                    except Exception:
+                        pass
+                return True
         self._record_arrival({
             "MessageId": str(body.get("MessageId") or ""),
             "EquipmentId": str(body.get("EquipmentId") or ""),
@@ -310,9 +398,16 @@ class ForwardService:
         ok = self._enqueue("telemetry", messages, count_event=False)
         if ok:
             self._sink_call("on_report", body)
+            if self.log_sink is not None:
+                try:
+                    self.log_sink.on_bundle(body)
+                except Exception:
+                    pass
         return ok
 
     def submit_event(self, body) -> bool:
+        if self._is_other_run(self._run_id_of(body)):
+            return True  # counted OtherRun, never forwarded
         eid = ""
         try:
             eid = str((body or {}).get("EventId") or "")
@@ -325,7 +420,7 @@ class ForwardService:
                     dup = True
                 else:
                     self._seen_event_ids[eid] = True
-                    if len(self._seen_event_ids) > 200_000:
+                    if len(self._seen_event_ids) > 1_000_000:
                         self._seen_event_ids.pop(
                             next(iter(self._seen_event_ids)))
                     dup = False
@@ -383,6 +478,8 @@ class ForwardService:
     def _sender_loop(self, kind: str) -> None:
         limit = self._event_batch if kind == "event" else self._batch
         backoff = self._retry_base_s
+        poison_key = None
+        poison_tries = 0
         while not self._stop.is_set():
             rows = self._spool.take(kind, limit)
             if not rows:
@@ -414,6 +511,34 @@ class ForwardService:
                     else:
                         self.sent_telemetry += len(ids)
                 backoff = self._retry_base_s
+                poison_key, poison_tries = None, 0
+            elif 400 <= status < 500 and status not in (408, 409, 425, 429):
+                # Deterministic rejection (poison batch): retrying the
+                # same head batch forever wedges everything behind it.
+                # After 3 identical head failures, quarantine to DLQ
+                # evidence and ack the spool rows away.
+                with self._counter_lock:
+                    self.retries += 1
+                key = (ids[0], len(ids))
+                if key == poison_key:
+                    poison_tries += 1
+                else:
+                    poison_key, poison_tries = key, 1
+                if poison_tries >= 3:
+                    reason = (f"sim rejected batch status={status} "
+                              f"after {poison_tries} tries (quarantined)")
+                    log.error("forwarder quarantine: %s kind=%s rows=%d",
+                              reason, kind, len(ids))
+                    for payload in payloads:
+                        self._log_error(kind, payload, reason)
+                    with self._counter_lock:
+                        self.dlq += len(ids)
+                    self._spool.ack(kind, ids)
+                    poison_key, poison_tries = None, 0
+                    backoff = self._retry_base_s
+                else:
+                    self._stop.wait(backoff)
+                    backoff = min(backoff * 2.0, self._retry_max_s)
             else:
                 with self._counter_lock:
                     self.retries += 1
@@ -479,6 +604,12 @@ class ForwardService:
                 "sent_telemetry": self.sent_telemetry,
                 "sent_events": self.sent_events,
                 "retries": self.retries,
+                "late": self._late,
+                "other_run": self._other_run,
+                "bundle_duplicates": self._bundle_duplicates,
+                "duplicates": self._duplicates,
+                "seq_ooo": self._seq_ooo,
+                "event_duplicates": self._event_duplicates,
             }
         base["spool"] = self._spool.counts()
         base["running"] = self.is_running()
