@@ -96,13 +96,15 @@ class ForwardService:
         self._bundle_duplicates = 0
         # Set by composition per run ("" = no gating, nostart accepts all).
         self.current_run_id: str = ""
-        self._seen_msg_ids: dict = {}
         self._seen_event_ids: dict = {}
         self._seen_bundle_ids: dict = {}
         self._bundle_last_seq: dict = {}
-        self._last_source_ts: dict = {}
-        self._last_arrival_ms: dict = {}
-        self._max_gap_window: dict = {}
+        # _track_message의 스트라이프: 전역 카운터 락과 분리해
+        # lane 스레드 간 경합을 줄인다 (스트림은 프로토콜·설비 귀속).
+        self._track_stripes = [
+            {"lock": threading.Lock(), "seen": {}, "last_ts": {},
+             "last_arr": {}, "max_gap": {}, "dup": 0, "ooo": 0}
+            for _ in range(32)]
         self._seq_lock = threading.Lock()
         self._seq: dict = {}
         self._latest: dict = {}
@@ -162,39 +164,52 @@ class ForwardService:
             return "MQTT"
         return "REST"
 
+    def _dup_ooo_totals(self):
+        """중복/순서역행 누적 (전역분 + 스트라이프 합)."""
+        dup = int(self._duplicates)
+        ooo = int(self._seq_ooo)
+        for stripe in self._track_stripes:
+            with stripe["lock"]:
+                dup += stripe["dup"]
+                ooo += stripe["ooo"]
+        return dup, ooo
+
     def _track_message(self, msg: dict, protocol: str, *,
                        count_received: bool = True) -> None:
         try:
-            with self._counter_lock:
-                if count_received:
-                    name = self._proto_name(protocol)
+            if count_received:
+                name = self._proto_name(protocol)
+                with self._counter_lock:
                     self._proto_counts[name] = (
                         self._proto_counts.get(name, 0) + 1)
+            equip = str(msg.get("equipment_id") or "")
+            sid = str(msg.get("signal_id") or "")
+            stripe = self._track_stripes[
+                hash((equip, sid)) % len(self._track_stripes)]
+            with stripe["lock"]:
                 mid = str(msg.get("message_id") or "")
                 if mid:
-                    if mid in self._seen_msg_ids:
-                        self._duplicates += 1
+                    seen = stripe["seen"]
+                    if mid in seen:
+                        stripe["dup"] += 1
                     else:
-                        self._seen_msg_ids[mid] = True
-                        if len(self._seen_msg_ids) > 1_000_000:
-                            self._seen_msg_ids.pop(
-                                next(iter(self._seen_msg_ids)))
-                key = (str(msg.get("equipment_id") or ""),
-                       str(msg.get("signal_id") or ""))
+                        seen[mid] = True
+                        if len(seen) > 8192:
+                            seen.pop(next(iter(seen)))
                 ts = str(msg.get("event_time") or "")
-                prev_ts = self._last_source_ts.get(key)
+                key = (equip, sid)
+                prev_ts = stripe["last_ts"].get(key)
                 if prev_ts is not None and ts and ts < prev_ts:
-                    self._seq_ooo += 1
+                    stripe["ooo"] += 1
                 elif ts:
-                    self._last_source_ts[key] = ts
-                equip = key[0]
+                    stripe["last_ts"][key] = ts
                 now_ms = int(time.monotonic() * 1000)
-                prev_arr = self._last_arrival_ms.get(equip)
+                prev_arr = stripe["last_arr"].get(equip)
                 if prev_arr is not None and now_ms > prev_arr:
                     gap = now_ms - prev_arr
-                    if gap > self._max_gap_window.get(equip, 0):
-                        self._max_gap_window[equip] = gap
-                self._last_arrival_ms[equip] = now_ms
+                    if gap > stripe["max_gap"].get(equip, 0):
+                        stripe["max_gap"][equip] = gap
+                stripe["last_arr"][equip] = now_ms
         except Exception:
             pass
 
@@ -211,6 +226,7 @@ class ForwardService:
             pass
 
     def snapshot_counters(self) -> dict:
+        dup_total, ooo_total = self._dup_ooo_totals()
         with self._counter_lock:
             return {
                 "received_by_protocol": {
@@ -218,8 +234,8 @@ class ForwardService:
                     "MQTT": int(self._proto_counts.get("MQTT", 0)),
                     "REST": int(self._proto_counts.get("REST", 0)),
                 },
-                "duplicates": int(self._duplicates),
-                "seq_ooo": int(self._seq_ooo),
+                "duplicates": int(dup_total),
+                "seq_ooo": int(ooo_total),
                 "late": int(self._late),
                 "other_run": int(self._other_run),
                 "bundle_duplicates": int(self._bundle_duplicates),
@@ -231,10 +247,14 @@ class ForwardService:
             }
 
     def drain_max_gap(self) -> dict:
-        with self._counter_lock:
-            out = dict(self._max_gap_window)
-            self._max_gap_window = {}
-            return out
+        out: dict = {}
+        for stripe in self._track_stripes:
+            with stripe["lock"]:
+                for equip, gap in stripe["max_gap"].items():
+                    if gap > out.get(equip, 0):
+                        out[equip] = gap
+                stripe["max_gap"].clear()
+        return out
 
     def _log_error(self, kind: str, body, reason: str = "unmappable") -> None:
         sink = self.log_sink
@@ -737,6 +757,7 @@ class ForwardService:
         return float(samples[min(idx, len(samples) - 1)])
 
     def stats(self) -> dict:
+        dup_total, ooo_total = self._dup_ooo_totals()
         with self._counter_lock:
             base = {
                 "received_telemetry": self.received_telemetry,
@@ -748,8 +769,8 @@ class ForwardService:
                 "late": self._late,
                 "other_run": self._other_run,
                 "bundle_duplicates": self._bundle_duplicates,
-                "duplicates": self._duplicates,
-                "seq_ooo": self._seq_ooo,
+                "duplicates": dup_total,
+                "seq_ooo": ooo_total,
                 "event_duplicates": self._event_duplicates,
             }
         base["spool"] = self._spool.counts()
