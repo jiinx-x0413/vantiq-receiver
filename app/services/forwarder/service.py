@@ -14,6 +14,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import deque
 from typing import Any, Callable, Optional
 
 from .normalize import (
@@ -77,6 +78,11 @@ class ForwardService:
         # Optional record sink (arrivals/counts/events/errors JSONL).
         # Purely additive accounting; None = no recording.
         self.log_sink = log_sink
+        # Optional test1 bundle/judge engine (spec 5절): feeds from
+        # submit_signal, records bundles/events via the log sink.
+        # Set per run by composition; None = relay only.
+        self.test1_engine = None
+        self._engine_warned = False
         self._arrivals_every = max(int(arrivals_every or 100), 1)
         self._arrival_seen = 0
         self._proto_counts: dict = {}
@@ -111,6 +117,11 @@ class ForwardService:
         self.sent_events = 0
         self.retries = 0
         self._counter_lock = threading.Lock()
+        # Rolling sim POST latencies (ms) for the summary p95 cell.
+        # Appended by both sender threads; bounded so a long soak
+        # cannot grow memory (old samples age out).
+        self._send_latency_ms: deque = deque(maxlen=2000)
+        self._latency_lock = threading.Lock()
 
     # -- sequencing / latest ---------------------------------------------
     def _next_seq(self, equipment_id: str, signal_id: str) -> int:
@@ -302,7 +313,25 @@ class ForwardService:
         ok = self._enqueue("telemetry", [msg], count_event=False)
         if ok:
             self._sink_call("on_signal", msg, body)
+            self._feed_test1_engine(body, headers)
         return ok
+
+    def _feed_test1_engine(self, body, headers) -> None:
+        """시험1 묶음·판정 엔진에 표본을 넘긴다 (기록 전용, 실패해도 중계는 계속)."""
+        eng = getattr(self, "test1_engine", None)
+        if eng is None:
+            return
+        try:
+            import time as _time
+
+            eng.feed_envelope(
+                {"Headers": dict(headers or {}), "Body": body},
+                arrival_ms=int(_time.time() * 1000))
+        except Exception as exc:  # fail-open
+            if not self._engine_warned:
+                self._engine_warned = True
+                log.warning("test1 engine feed failed (fail-open): %s: %s",
+                            type(exc).__name__, exc)
 
     def submit_reading(self, reading) -> bool:
         msg = reading_to_message(reading, self._next_seq)
@@ -500,7 +529,13 @@ class ForwardService:
                            "sent_at": _utc_now_iso(),
                            "messages": payloads}
                     url = self._ingest_url
-                status = int(self._poster(url, doc, self._headers()))
+                _t0 = time.perf_counter()
+                try:
+                    status = int(self._poster(url, doc, self._headers()))
+                finally:
+                    with self._latency_lock:
+                        self._send_latency_ms.append(
+                            (time.perf_counter() - _t0) * 1000.0)
             except Exception:
                 status = 0
             if 200 <= status < 300:
@@ -594,6 +629,15 @@ class ForwardService:
                      if int(e.get("_seq", 0)) > int(since or 0)]
             latest = self._event_seq
         return items[:max(int(limit or 200), 1)], latest
+
+    def p95_latency_ms(self) -> float:
+        """95th percentile of recent sim POST latencies (0.0 if none)."""
+        with self._latency_lock:
+            samples = sorted(self._send_latency_ms)
+        if not samples:
+            return 0.0
+        idx = max(0, int(-(-0.95 * len(samples) // 1)) - 1)
+        return float(samples[min(idx, len(samples) - 1)])
 
     def stats(self) -> dict:
         with self._counter_lock:

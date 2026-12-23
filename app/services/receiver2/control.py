@@ -31,26 +31,29 @@ class RunControl:
             return {"error": "PlanHashMismatch", "status": 422}
         self.run_id = body.get("RunId", "")
         self.manifest = dict(body)
-        self.state = "Running"
         run_dir = Path(self.results_dir) / self.run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "run.json").write_text(
             __import__("json").dumps(body, ensure_ascii=False, indent=2),
             encoding="utf-8")
+        self.state = "Running"
         # TODO: Kafka 끝-offset 조회 후 직접 할당, MQTT SUBACK, REST 대기
         # 완료 후 Ready. 30초 내 Ready 없으면 시험 시작 안 함 (11.1절).
         return {"Ready": True, "status": 200}
 
     def end(self, body: dict, totals: dict) -> dict:
         self.state = "Ending"
-        # TODO: 5초 무수신 대기 → 남은 타이머 → 열린 묶음 end 닫힘 → DB flush
-        run_dir = Path(self.results_dir) / self.run_id
-        record = {**self.manifest, **body, "Totals": totals}
-        (run_dir / "run.json").write_text(
-            __import__("json").dumps(record, ensure_ascii=False, indent=2),
-            encoding="utf-8")
-        self.state = "Idle"
-        return {"Totals": totals, "status": 200}
+        try:
+            # TODO: 5초 무수신 대기 → 남은 타이머 → 열린 묶음 end 닫힘 → DB flush
+            run_dir = Path(self.results_dir) / self.run_id
+            record = {**self.manifest, **body, "Totals": totals}
+            (run_dir / "run.json").write_text(
+                __import__("json").dumps(record, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            return {"Totals": totals, "status": 200}
+        finally:
+            # 기록 실패에도 회차가 Ending에 갇히지 않게 한다.
+            self.state = "Idle"
 
     def status(self, received: int = 0, queue: int = 0, events: int = 0) -> dict:
         return {"RunId": self.run_id, "State": self.state,

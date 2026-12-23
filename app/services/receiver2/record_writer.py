@@ -50,6 +50,11 @@ class RecordWriter:
         self._q.put((name, _dump(obj)))
         self.queued += 1
 
+    def touch(self, name: str) -> None:
+        """기록이 없어도 파일이 존재해야 하는 산출물을 빈 파일로 만든다."""
+        with open(self.run_dir / name, "a", encoding="utf-8"):
+            pass
+
     def _handle(self, name: str):
         h = self._handles.get(name)
         if h is None:

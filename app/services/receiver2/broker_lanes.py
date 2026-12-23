@@ -322,26 +322,28 @@ class KafkaLane:
                 if not plist:
                     plist = [0, 1, 2]
                 parts.extend(TopicPartition(t, p) for p in plist)
-            consumer.assign(parts)
             try:
                 committed = {(c.topic, c.partition): c.offset
                              for c in consumer.committed(parts, timeout=5.0)}
             except Exception:
                 committed = {}
             for tp in parts:
+                start = committed.get((tp.topic, tp.partition), -1)
                 try:
-                    start = committed.get((tp.topic, tp.partition), -1)
                     if start is not None and start >= 0:
-                        consumer.seek(tp, start)
+                        tp.offset = int(start)
                     else:
                         _low, high = consumer.get_watermark_offsets(
                             tp, timeout=5.0)
                         start = high
-                        consumer.seek(tp, high)
-                    log.info("kafka lane %s start %s/%s offset=%s",
-                             self.name, tp.topic, tp.partition, start)
+                        tp.offset = int(high)
                 except Exception:
-                    continue
+                    # -1(OFFSET_END): assign 시 끝 offset으로 해석된다.
+                    start = -1
+                    tp.offset = -1
+                log.info("kafka lane %s start %s/%s offset=%s",
+                         self.name, tp.topic, tp.partition, start)
+            consumer.assign(parts)
             self.ready.set()
             log.info("kafka lane %s ready (%d partitions)", self.name,
                      len(parts))

@@ -18,6 +18,15 @@ log = logging.getLogger("receiver.composition")
 
 SUMMARY_INTERVAL_S = 5.0
 
+
+def _summary_interval_s() -> float:
+    """Boxed summary cadence (RECEIVER_SUMMARY_INTERVAL_S, default 5s)."""
+    try:
+        return float(os.getenv("RECEIVER_SUMMARY_INTERVAL_S",
+                                 str(SUMMARY_INTERVAL_S)) or SUMMARY_INTERVAL_S)
+    except (TypeError, ValueError):
+        return SUMMARY_INTERVAL_S
+
 _composition: Optional["ReceiverComposition"] = None
 
 
@@ -33,6 +42,13 @@ class _DbSink:
     def __init__(self, load_manager, record_writer=None) -> None:
         self._lm = load_manager
         self._writer = record_writer
+
+    def saved_total(self) -> int:
+        """Cumulative DB rows attempted (summary save cell; fail-open 0)."""
+        try:
+            return int(self._lm.saved_total())
+        except Exception:
+            return 0
 
     def on_signal(self, msg: dict, body=None) -> None:
         try:
@@ -106,8 +122,12 @@ class ReceiverComposition:
         self.spool = None
         self.gateway_ingress = None
         self.lanes = None  # LaneManager (시험별 broker lane)
+        self.test1_engine = None  # 시험1 묶음·판정 엔진 (Test1Engine)
+        self._engine_stop = None
+        self._engine_thread = None
         self.db_sink = None
         self.log_sink = None
+        self.ingest_url = ""  # startup 시 확정 (요약 OUT:sim@host:port용)
         self._started = False
         # serve_all runs lifespan on 3 server threads concurrently;
         # serialize startup/shutdown so exactly one wins (a second
@@ -152,6 +172,7 @@ class ReceiverComposition:
                       or "http://127.0.0.1:3000/api/ingest")
         events_url = (os.getenv("PRODUCT_EVENTS_URL", "")
                       or ingest_url.replace("/api/ingest", "/api/events"))
+        self.ingest_url = ingest_url
         try:
             arrivals_every = int(
                 os.getenv("RECEIVER_ARRIVALS_EVERY", "100") or 100)
@@ -277,14 +298,20 @@ class ReceiverComposition:
             pass
 
     async def _summary_loop(self) -> None:
+        # Boxed operational summary (app/services/summary.py, relayserver
+        # parity): one log record per interval to the terminal (+ the
+        # RECEIVER_LOG_FILE handler when run.bat sets it). Fail-open: a
+        # broken tick warns once and the loop keeps the relay alive.
+        from app.services.summary import SummaryLogger
+
+        summary = SummaryLogger(interval_s=_summary_interval_s())
         while True:
             try:
-                await asyncio.sleep(SUMMARY_INTERVAL_S)
+                await asyncio.sleep(summary.interval_s)
             except asyncio.CancelledError:
                 break
             try:
-                if self.forwarder is not None:
-                    log.info("forwarder stats: %s", self.forwarder.stats())
+                summary.tick(self)
             except Exception:
                 log.warning("summary failed", exc_info=True)
 
@@ -382,8 +409,80 @@ class ReceiverComposition:
             except Exception:
                 pass
 
+    def _finish_test1_engine(self) -> None:
+        """시험1 엔진 종료: 틱 스레드 정지 + 남은 묶음 마감 (기록 전용)."""
+        eng = self.test1_engine
+        if eng is None:
+            return
+        self.test1_engine = None
+        if self.forwarder is not None:
+            try:
+                self.forwarder.test1_engine = None
+            except Exception:
+                pass
+        if self._engine_stop is not None:
+            self._engine_stop.set()
+        thread = self._engine_thread
+        if thread is not None:
+            thread.join(timeout=2.0)
+        self._engine_stop = None
+        self._engine_thread = None
+        try:
+            import time as _time
+
+            eng.finish(int(_time.time() * 1000))
+        except Exception as exc:
+            log.warning("test1 engine finish failed (fail-open): %s", exc)
+
+    def _start_test1_engine(self, run_id: str, body: dict | None) -> None:
+        """시험1: 표본을 1초 묶음으로 묶고 판정해 bundles/events로 기록한다.
+
+        중계(스풀→sim)는 그대로 두고, 엔진은 기록 전용이다(fail-open).
+        """
+        t0 = str((body or {}).get("T0") or "")
+        if not t0:
+            log.warning("test1 engine skipped: start body has no T0")
+            return
+        tend = str((body or {}).get("TEnd") or "") or None
+
+        def _on_bundle(report):
+            sink = self.log_sink
+            if sink is not None:
+                sink.on_bundle(report)
+
+        def _on_event(event):
+            sink = self.log_sink
+            if sink is not None:
+                sink.on_event(event)
+
+        from app.services.receiver2.engine import Test1Engine
+
+        eng = Test1Engine(run_id, t0, tend,
+                          on_bundle=_on_bundle, on_event=_on_event)
+        self.test1_engine = eng
+        if self.forwarder is not None:
+            self.forwarder.test1_engine = eng
+        stop = threading.Event()
+        self._engine_stop = stop
+
+        def _tick_loop():
+            import time as _time
+
+            while not stop.wait(0.25):
+                try:
+                    eng.tick(int(_time.time() * 1000))
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_tick_loop, daemon=True,
+                                  name="test1-engine-tick")
+        self._engine_thread = thread
+        thread.start()
+        log.info("test1 engine open (run=%s)", run_id)
+
     def close_run(self) -> None:
-        """run 종료: DB 싱크 flush/stop + 기록을 nostart로 복귀."""
+        """run 종료: 묶음 마감 + DB 싱크 flush/stop + 기록을 nostart로 복귀."""
+        self._finish_test1_engine()
         self._close_db_sink()
         if self.forwarder is not None:
             self.forwarder.current_run_id = ""
@@ -459,6 +558,12 @@ class ReceiverComposition:
             self.lanes.start(int(test))
         except Exception as exc:
             log.warning("lanes start failed: %s", exc)
+        if int(test) == 1:
+            try:
+                self._finish_test1_engine()
+                self._start_test1_engine(str(run_id or ""), body)
+            except Exception as exc:
+                log.warning("test1 engine start failed (fail-open): %s", exc)
         return self.forwarder
 
     def stop_lanes(self) -> None:

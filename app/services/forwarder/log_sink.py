@@ -202,6 +202,12 @@ class ReceiverLogSink:
 
     # -- lifecycle ------------------------------------------------------------
     def start(self) -> None:
+        # 채점기는 파일 존재를 전제로 읽는다. 이벤트/묶음이 없어도 빈 파일로 둔다.
+        for _name in ("events.jsonl", "bundles.jsonl"):
+            try:
+                self._writer.touch(_name)
+            except Exception:
+                pass
         self._writer.start()
         self._thread = threading.Thread(
             target=self._loop, name="receiver-log-sink", daemon=True)

@@ -31,6 +31,24 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
+# Optional file mirror (run.bat sets RECEIVER_LOG_FILE): the same records
+# still print to the terminal, and also append to the file. Unset = no
+# file (direct `python main.py` and tests stay side-effect free).
+_log_file = (_os.getenv("RECEIVER_LOG_FILE", "") or "").strip()
+if _log_file:
+    try:
+        _log_path = Path(_log_file)
+        if str(_log_path.parent) not in ("", "."):
+            _log_path.parent.mkdir(parents=True, exist_ok=True)
+        _file_handler = logging.FileHandler(str(_log_path),
+                                            encoding="utf-8")
+        _file_handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(_file_handler)
+    except Exception:
+        pass  # fail-open: terminal logging still works
+
 from app.api.routers.health_router import router as health_router
 from app.api.routers.run_router import router as run_router
 from app.composition import get_composition
@@ -171,8 +189,11 @@ def serve_all() -> None:
         t.start()
         threads.append(t)
     try:
-        for t in threads:
-            t.join()
+        # join()에 막히면 Windows에서 Ctrl+C가 먹히지 않으므로
+        # 짧은 타임아웃으로 반복해 신호를 확인한다.
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(timeout=0.5)
     except KeyboardInterrupt:
         pass
 

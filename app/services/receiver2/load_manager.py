@@ -67,6 +67,15 @@ class LoadManager:
         except Exception:
             return {}
 
+    def saved_total(self) -> int:
+        """Cumulative rows handed to the backend (flushed + pending).
+
+        flushed_rows grows on each backend flush; _pending_rows counts
+        rows written since the last flush (both the queued report path
+        and the direct _DbSink signal path). Summary diffs this total.
+        """
+        return int(self.flushed_rows or 0) + int(self._pending_rows or 0)
+
     def start(self) -> None:
         self._worker.start()
 
