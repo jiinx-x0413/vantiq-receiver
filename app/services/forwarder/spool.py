@@ -254,7 +254,8 @@ class MemorySpool:
     한도는 대기 행 수 기준 백프레셔로 동작한다.
     """
 
-    def __init__(self, max_rows: int = 500000, path: str = "") -> None:
+    def __init__(self, max_rows: int = 500000, path: str = "",
+                 ttl_s: Optional[float] = None) -> None:
         from collections import OrderedDict
 
         self._rows = {kind: OrderedDict() for kind in _KINDS}
@@ -263,6 +264,61 @@ class MemorySpool:
         self._next_id = 1
         self._closed = False
         self._path = str(path or "")
+        # AUTO_MEMORY_CLEAR=1 이면 오래된 행을 TTL(RECEIVER_SPOOL_MEMORY_TTL_S,
+        # 기본 60초) 경과 시 자동 만료시킨다. sim이 동시에 떠 있는 운용에서
+        # 메모리에 오래 쌓이지 않게 하는 안전장치이며, 기본값은 꺼짐이다.
+        self._ttl_s = self._resolve_ttl(ttl_s)
+        self._sweeper = None
+        if self._ttl_s is not None:
+            self._sweeper = threading.Thread(
+                target=self._sweep_loop, name="memory-spool-ttl", daemon=True)
+            self._sweeper.start()
+
+    @staticmethod
+    def _resolve_ttl(ttl_s: Optional[float]) -> Optional[float]:
+        if ttl_s is not None:
+            try:
+                value = float(ttl_s)
+            except (TypeError, ValueError):
+                return None
+            return value if value > 0 else None
+        flag = str(os.getenv("AUTO_MEMORY_CLEAR", "") or "").strip().lower()
+        if flag not in ("1", "true", "yes", "on"):
+            return None
+        try:
+            value = float(os.getenv("RECEIVER_SPOOL_MEMORY_TTL_S", "60") or 60)
+        except (TypeError, ValueError):
+            value = 60.0
+        return value if value > 0 else None
+
+    def _sweep_locked(self, now: Optional[float] = None) -> int:
+        """TTL을 넘긴 가장 오래된 행부터 제거한다 (cond 락 보유 중 호출)."""
+        if self._ttl_s is None:
+            return 0
+        now = time.monotonic() if now is None else now
+        removed = 0
+        for rows in self._rows.values():
+            while rows:
+                first_id = next(iter(rows))
+                if now - rows[first_id][1] > self._ttl_s:
+                    del rows[first_id]
+                    removed += 1
+                else:
+                    break
+        if removed:
+            self._cond.notify_all()
+        return removed
+
+    def _sweep_loop(self) -> None:
+        interval = min(5.0, max(0.2, (self._ttl_s or 60.0) / 4.0))
+        while True:
+            with self._cond:
+                if self._closed:
+                    return
+                self._cond.wait(timeout=interval)
+                if self._closed:
+                    return
+                self._sweep_locked()
 
     @property
     def path(self) -> str:
@@ -282,8 +338,10 @@ class MemorySpool:
                  for p in payloads]
         deadline = None if timeout_s is None else (
             time.monotonic() + max(float(timeout_s or 0.0), 0.0))
+        enqueued_at = time.monotonic()
         with self._cond:
             while True:
+                self._sweep_locked()
                 if self._closed:
                     return False
                 if self._pending_locked() + len(texts) <= self._max_rows:
@@ -295,7 +353,7 @@ class MemorySpool:
                 self._cond.wait(timeout=remaining)
             rows = self._rows[kind]
             for text in texts:
-                rows[self._next_id] = text
+                rows[self._next_id] = (text, enqueued_at)
                 self._next_id += 1
             self._cond.notify_all()
         return True
@@ -305,9 +363,10 @@ class MemorySpool:
         if kind not in _KINDS:
             return []
         with self._cond:
+            self._sweep_locked()
             items = list(self._rows[kind].items())[:max(int(limit or 0), 0)]
         out = []
-        for row_id, text in items:
+        for row_id, (text, _ts) in items:
             try:
                 out.append((int(row_id), json.loads(text)))
             except Exception:
@@ -326,10 +385,12 @@ class MemorySpool:
 
     def counts(self) -> dict:
         with self._cond:
+            self._sweep_locked()
             return {kind: len(self._rows[kind]) for kind in _KINDS}
 
     def pending(self) -> int:
         with self._cond:
+            self._sweep_locked()
             return self._pending_locked()
 
     def backup_to(self, dest) -> None:
@@ -339,9 +400,10 @@ class MemorySpool:
         (수백만 행 백업이 시작 타임아웃 안에 끝나야 한다).
         """
         with self._cond:
+            self._sweep_locked()
             snapshot = [(kind, rid, text)
                         for kind in _KINDS
-                        for rid, text in self._rows[kind].items()]
+                        for rid, (text, _ts) in self._rows[kind].items()]
         with open(dest, "w", encoding="utf-8", buffering=1024 * 1024) as fh:
             write = fh.write
             for kind, rid, text in snapshot:
@@ -360,3 +422,6 @@ class MemorySpool:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+        if self._sweeper is not None:
+            self._sweeper.join(timeout=max(float(timeout or 0.0), 0.0))
+            self._sweeper = None

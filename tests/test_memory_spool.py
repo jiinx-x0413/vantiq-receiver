@@ -10,6 +10,34 @@ from app.services.forwarder.spool import MemorySpool
 from app.services.receiver2.engine import Test1Engine
 
 
+def test_memory_spool_ttl_expires(tmp_path, monkeypatch):
+    import time as _time
+
+    monkeypatch.setenv("AUTO_MEMORY_CLEAR", "1")
+    monkeypatch.setenv("RECEIVER_SPOOL_MEMORY_TTL_S", "0.2")
+    spool = MemorySpool(max_rows=100, path=str(tmp_path / "spool.db"))
+    try:
+        assert spool.enqueue_and_wait("telemetry", [{"a": 1}, {"a": 2}])
+        assert spool.counts()["telemetry"] == 2
+        _time.sleep(0.35)
+        assert spool.counts()["telemetry"] == 0  # expired after TTL
+    finally:
+        spool.close()
+
+
+def test_memory_spool_no_ttl_by_default(tmp_path, monkeypatch):
+    import time as _time
+
+    monkeypatch.delenv("AUTO_MEMORY_CLEAR", raising=False)
+    spool = MemorySpool(max_rows=100, path=str(tmp_path / "spool.db"))
+    try:
+        assert spool.enqueue_and_wait("telemetry", [{"a": 1}])
+        _time.sleep(0.25)
+        assert spool.counts()["telemetry"] == 1  # kept without the toggle
+    finally:
+        spool.close()
+
+
 def test_memory_spool_roundtrip(tmp_path):
     spool = MemorySpool(max_rows=100, path=str(tmp_path / "spool.db"))
     try:
