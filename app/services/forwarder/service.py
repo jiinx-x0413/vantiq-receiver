@@ -287,34 +287,77 @@ class ForwardService:
         except Exception:
             pass
 
-    def submit_signal(self, body, headers=None, protocol: str = "",
-                      sent_at_ms=None) -> bool:
+    def _prepare_signal(self, body, headers, protocol, sent_at_ms):
+        """Normalize + track one signal. Returns (msg, consumed).
+
+        consumed=True means the caller must not enqueue (DLQ/other-run are
+        counted and deliberately consumed, never wedging the lane).
+        """
         msg = signal_to_message(body, headers, protocol, self._next_seq)
         if msg is None:
             with self._counter_lock:
                 self.dlq += 1
             log.warning("forwarder dlq: unmappable signal body")
             self._log_error("signal", body)
-            return True  # consumed deliberately (counted), never wedges lane
+            return None, True
         self._track_message(msg, protocol)
         if self._is_other_run(self._run_id_of(body, headers)):
-            return True  # counted (Received + OtherRun), never forwarded
-        self._record_arrival({
-            "MessageId": str((body or {}).get("MessageId") or
-                             msg.get("message_id") or ""),
-            "EquipmentId": msg.get("equipment_id", ""),
-            "SignalId": msg.get("signal_id", ""),
-            "SourceTimestamp": msg.get("event_time", ""),
-            "ArrivedAt": _utc_now_iso(),
-            "Protocol": self._proto_name(protocol),
-            "SentAt": (_iso_ms(int(sent_at_ms))
-                       if sent_at_ms else None),
-        })
-        ok = self._enqueue("telemetry", [msg], count_event=False)
-        if ok:
+            return None, True  # counted (Received + OtherRun), never forwarded
+        # 샘플링 게이트를 먼저 통과한 경우에만 도착 레코드를 만든다
+        # (전 건에 대해 시각 문자열을 만들지 않는다).
+        if self.log_sink is not None:
+            self._arrival_seen += 1
+            if (self._arrival_seen - 1) % self._arrivals_every == 0:
+                try:
+                    self.log_sink.on_arrival({
+                        "MessageId": str((body or {}).get("MessageId") or
+                                         msg.get("message_id") or ""),
+                        "EquipmentId": msg.get("equipment_id", ""),
+                        "SignalId": msg.get("signal_id", ""),
+                        "SourceTimestamp": msg.get("event_time", ""),
+                        "ArrivedAt": _utc_now_iso(),
+                        "Protocol": self._proto_name(protocol),
+                        "SentAt": (_iso_ms(int(sent_at_ms))
+                                   if sent_at_ms else None),
+                    })
+                except Exception:
+                    pass
+        return msg, False
+
+    def submit_signal(self, body, headers=None, protocol: str = "",
+                      sent_at_ms=None) -> bool:
+        return self.submit_signals_batch(
+            [(body, headers, protocol, sent_at_ms)])[0]
+
+    def submit_signals_batch(self, items) -> list:
+        """Submit many signals with ONE spool commit for the whole batch.
+
+        items: [(body, headers, protocol, sent_at_ms), ...]
+        Returns per-item ok flags (DLQ/other-run count as consumed=True;
+        spool failure marks every accepted item False so the lane holds
+        its offsets and redelivers the batch).
+        """
+        results = [True] * len(items)
+        payloads: list = []
+        accepted: list = []
+        for idx, (body, headers, protocol, sent_at_ms) in enumerate(items):
+            msg, consumed = self._prepare_signal(
+                body, headers, protocol, sent_at_ms)
+            if consumed:
+                continue
+            payloads.append(msg)
+            accepted.append((idx, msg, body, headers))
+        if not payloads:
+            return results
+        ok = self._enqueue("telemetry", payloads, count_event=False)
+        if not ok:
+            for idx, _msg, _body, _headers in accepted:
+                results[idx] = False
+            return results
+        for _idx, msg, body, headers in accepted:
             self._sink_call("on_signal", msg, body)
             self._feed_test1_engine(body, headers)
-        return ok
+        return results
 
     def _feed_test1_engine(self, body, headers) -> None:
         """시험1 묶음·판정 엔진에 표본을 넘긴다 (기록 전용, 실패해도 중계는 계속)."""

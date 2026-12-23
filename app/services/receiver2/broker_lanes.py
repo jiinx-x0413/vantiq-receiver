@@ -113,10 +113,12 @@ class KafkaLane:
     def __init__(self, host: str, topics: list, on_record,
                  discover_partitions: bool = False,
                  poll_s: float = 0.5, batch_n: int = 1000,
-                 name: str = "kafka", on_parse_error=None) -> None:
+                 name: str = "kafka", on_parse_error=None,
+                 on_batch=None) -> None:
         self.host = host
         self.topics = list(topics)
         self._cb = on_record
+        self._on_batch = on_batch
         self._on_parse_error = on_parse_error
         self._last_poll_error_log = 0.0
         self._discover = discover_partitions
@@ -221,14 +223,17 @@ class KafkaLane:
                     continue
                 last_ok: dict = {}
                 blocked: set = set()
+                entries = []  # (rec, parsed) 순서 보존
                 for records in batch.values():
                     for rec in records:
                         if self._stop.is_set():
                             break
-                        ok = self._handle_kafka_python(rec)
-                        _advance_offset(
-                            last_ok, blocked,
-                            (rec.topic, rec.partition), rec.offset, ok)
+                        entries.append((rec, self._parse_kafka_python(rec)))
+                oks = self._submit_parsed(entries)
+                for (rec, parsed), ok in zip(entries, oks):
+                    _advance_offset(
+                        last_ok, blocked,
+                        (rec.topic, rec.partition), rec.offset, ok)
                 self._commit_kafka_python(consumer, last_ok)
         finally:
             try:
@@ -252,7 +257,42 @@ class KafkaLane:
         except Exception:
             pass
 
+    def _submit_parsed(self, entries) -> list:
+        """entries[(raw, parsed)] -> ok 목록. parsed는 dict|True(독)|False(실패).
+
+        배치 콜백(on_batch)이 있으면 레코드 dict들을 한 번에 제출해
+        스풀 커밋을 배치로 묶는다. 없으면 기존 건별 콜백으로 폴백한다.
+        """
+        recs = [p for _raw, p in entries if isinstance(p, dict)]
+        oks_by_id: dict = {}
+        if recs:
+            if self._on_batch is not None:
+                try:
+                    boks = self._on_batch(recs)
+                except Exception as exc:
+                    self.errors += 1
+                    log.warning("kafka lane %s batch submit failed: %s: %s",
+                                self.name, type(exc).__name__, exc)
+                    boks = [False] * len(recs)
+            else:
+                boks = []
+                for r in recs:
+                    try:
+                        boks.append(bool(self._cb(r)))
+                    except Exception:
+                        boks.append(False)
+            for r, ok in zip(recs, boks):
+                oks_by_id[id(r)] = bool(ok)
+        return [bool(oks_by_id.get(id(p))) if isinstance(p, dict)
+                else bool(p) for _raw, p in entries]
+
     def _handle_kafka_python(self, rec) -> bool:
+        parsed = self._parse_kafka_python(rec)
+        if isinstance(parsed, dict):
+            return bool(self._cb(parsed))
+        return bool(parsed)
+
+    def _parse_kafka_python(self, rec):
         try:
             topic = getattr(rec, "topic", "")
             key = getattr(rec, "key", None)
@@ -289,12 +329,12 @@ class KafkaLane:
             self.received += 1
             _ts = getattr(rec, "timestamp", None)
             _sent_ms = _ts[1] if isinstance(_ts, tuple) else _ts
-            return bool(self._cb({"transport": "kafka", "topic": topic,
-                                  "key": key, "headers": headers,
-                                  "body": body,
-                                  "partition": getattr(rec, "partition"),
-                                  "offset": getattr(rec, "offset"),
-                                  "sent_at_ms": _sent_ms}))
+            return {"transport": "kafka", "topic": topic,
+                    "key": key, "headers": headers,
+                    "body": body,
+                    "partition": getattr(rec, "partition"),
+                    "offset": getattr(rec, "offset"),
+                    "sent_at_ms": _sent_ms}
         except Exception as exc:
             self.errors += 1
             log.warning("kafka lane %s record handling failed (offset held): %s: %s",
@@ -361,6 +401,7 @@ class KafkaLane:
                     continue
                 last_ok: dict = {}
                 blocked: set = set()
+                entries = []
                 for m in msgs or []:
                     if m is None:
                         continue
@@ -369,7 +410,9 @@ class KafkaLane:
                             continue
                     except Exception:
                         pass
-                    ok = self._handle_confluent(m)
+                    entries.append((m, self._parse_confluent(m)))
+                oks = self._submit_parsed(entries)
+                for (m, _p), ok in zip(entries, oks):
                     try:
                         _advance_offset(last_ok, blocked,
                                         (m.topic(), m.partition()),
@@ -397,6 +440,12 @@ class KafkaLane:
             pass
 
     def _handle_confluent(self, m) -> bool:
+        parsed = self._parse_confluent(m)
+        if isinstance(parsed, dict):
+            return bool(self._cb(parsed))
+        return bool(parsed)
+
+    def _parse_confluent(self, m):
         try:
             headers = {}
             for item in (m.headers() or []):
@@ -433,12 +482,12 @@ class KafkaLane:
                 _sent_ms = m.timestamp()[1]
             except Exception:
                 _sent_ms = None
-            return bool(self._cb({"transport": "kafka", "topic": topic,
-                                  "key": key, "headers": headers,
-                                  "body": body,
-                                  "partition": m.partition(),
-                                  "offset": m.offset(),
-                                  "sent_at_ms": _sent_ms}))
+            return {"transport": "kafka", "topic": topic,
+                    "key": key, "headers": headers,
+                    "body": body,
+                    "partition": m.partition(),
+                    "offset": m.offset(),
+                    "sent_at_ms": _sent_ms}
         except Exception as exc:
             self.errors += 1
             log.warning("kafka lane %s record handling failed (offset held): %s: %s",
@@ -451,11 +500,13 @@ class KafkaLane:
 # --------------------------------------------------------------------------
 class MqttLane:
     def __init__(self, host: str, port: int, topic_filter: str, on_record,
-                 name: str = "mqtt", on_parse_error=None) -> None:
+                 name: str = "mqtt", on_parse_error=None,
+                 on_batch=None) -> None:
         self.host = host
         self.port = port
         self.filter = topic_filter
         self._cb = on_record
+        self._on_batch = on_batch
         self._on_parse_error = on_parse_error
         self.name = name
         self.ready = threading.Event()
@@ -494,20 +545,32 @@ class MqttLane:
     def _worker_loop(self) -> None:
         while not self._stop.is_set() or not self._inbox.empty():
             try:
-                rec = self._inbox.get(timeout=0.2)
+                first = self._inbox.get(timeout=0.2)
             except queue.Empty:
                 continue
+            batch = [first]
+            while len(batch) < 500:
+                try:
+                    batch.append(self._inbox.get_nowait())
+                except queue.Empty:
+                    break
             try:
-                self._cb(rec)
+                if self._on_batch is not None:
+                    self._on_batch(batch)
+                else:
+                    for rec in batch:
+                        self._cb(rec)
             except Exception as exc:
                 self.errors += 1
-                log.warning("mqtt lane %s record handling failed: %s: %s",
+                log.warning("mqtt lane %s batch handling failed: %s: %s",
                             self.name, type(exc).__name__, exc)
             finally:
-                done = rec.get("_done") if isinstance(rec, dict) else None
-                if done is not None:
-                    try:
+                for rec in batch:
+                    done = rec.get("_done") if isinstance(rec, dict) else None
+                    if done is not None:
                         done.set()
+                    try:
+                        self._inbox.task_done()
                     except Exception:
                         pass
                 try:
@@ -737,24 +800,55 @@ class LaneManager:
             return self._cb_telemetry(rec)
         return self._cb_report_or_event(rec)
 
+    def _cb_telemetry_batch(self, recs: list) -> list:
+        """Kafka/MQTT 배치 표본을 스풀 커밋 1회로 제출한다."""
+        items = []
+        for rec in recs:
+            transport = str(rec.get("transport", "kafka")).upper()
+            items.append((rec.get("body"), rec.get("headers") or {},
+                          transport, rec.get("sent_at_ms")))
+        oks = self._fwd.submit_signals_batch(items)
+        self._touch()
+        return [bool(ok) for ok in oks]
+
+    def _cb_mqtt_batch(self, recs: list, test: int) -> list:
+        if int(test) != 1:
+            return [bool(self._cb_mqtt(rec, test)) for rec in recs]
+        oks = [True] * len(recs)
+        kept = []
+        for idx, rec in enumerate(recs):
+            if not self._mqtt_topic_ok(str(rec.get("topic", ""))):
+                self.mqtt_dropped_topic += 1
+                log.warning("mqtt lane dropped unroutable topic %s (counted)",
+                            rec.get("topic"))
+                continue
+            kept.append((idx, rec))
+        if kept:
+            boks = self._cb_telemetry_batch([rec for _i, rec in kept])
+            for (idx, _rec), ok in zip(kept, boks):
+                oks[idx] = bool(ok)
+        return oks
+
     # -- 기동 --
     def start(self, test: int) -> None:
         self.stop()
         self.test = test
         if test == 1:
-            sender = os.getenv("SENDER", "192.168.0.11")
+            sender = os.getenv("SENDER", "192.168.0.169")
             self._lanes = [
                 KafkaLane(f"{sender}:9092", telemetry_topics(),
                           self._cb_telemetry, name="t1-kafka",
-                          on_parse_error=self._on_parse_record),
+                          on_parse_error=self._on_parse_record,
+                          on_batch=self._cb_telemetry_batch),
                 MqttLane(*_split_host(os.getenv("MQTT_BROKER_URL",
                                                 f"{sender}:1883"), 1883),
                          "fab/#", lambda r: self._cb_mqtt(r, 1),
                          name="t1-mqtt",
-                         on_parse_error=self._on_parse_record),
+                         on_parse_error=self._on_parse_record,
+                         on_batch=lambda recs: self._cb_mqtt_batch(recs, 1)),
             ]
         else:
-            edge = os.getenv("EDGE", "192.168.0.13")
+            edge = os.getenv("EDGE", "192.168.0.150")
             topics = report_topics() + [EVENTS_TOPIC]
             self._lanes = [
                 KafkaLane(f"{edge}:9092", topics, self._cb_report_or_event,
@@ -764,7 +858,8 @@ class LaneManager:
                                                 f"{edge}:1883"), 1883),
                          "rep/#", lambda r: self._cb_mqtt(r, 2),
                          name="t2-mqtt",
-                         on_parse_error=self._on_parse_record),
+                         on_parse_error=self._on_parse_record,
+                         on_batch=lambda recs: self._cb_mqtt_batch(recs, 2)),
             ]
         for lane in self._lanes:
             try:

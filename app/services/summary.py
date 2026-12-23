@@ -314,8 +314,8 @@ def snapshot_from_composition(comp: Any) -> Dict[str, Any]:
 
     test = _safe(lambda: int(comp.lanes.test), None)
     run_id = str(_safe(lambda: comp.control.run_id, "") or "")
-    sender = _host_of(os.getenv("SENDER", "192.168.0.11"))
-    edge = _host_of(os.getenv("EDGE", "192.168.0.13"))
+    sender = _host_of(os.getenv("SENDER", "192.168.0.169"))
+    edge = _host_of(os.getenv("EDGE", "192.168.0.150"))
     if test == 1:
         mode = "test1"
         src = "kafka,mqtt,rest@%s" % sender

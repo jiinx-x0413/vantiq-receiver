@@ -13,18 +13,21 @@ Three projections, all lossless w.r.t. their input samples:
 from __future__ import annotations
 
 import datetime
+from functools import lru_cache
 from typing import Any, Callable, Mapping, Optional
 
 _SEVERITY_ALIAS = {"WARNING": "WARN", "CRITICAL": "FAULT",
                    "WARN": "WARN", "FAULT": "FAULT", "INFO": "INFO"}
 
 
+@lru_cache(maxsize=65536)
 def _iso_ms(ms: int) -> str:
     dt = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
     dt = dt + datetime.timedelta(milliseconds=int(ms))
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+@lru_cache(maxsize=65536)
 def _parse_ms(text: Any) -> Optional[int]:
     try:
         dt = datetime.datetime.fromisoformat(
@@ -34,6 +37,27 @@ def _parse_ms(text: Any) -> Optional[int]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return int(dt.timestamp() * 1000)
+
+
+def _canonical_ms_z(text: Any) -> bool:
+    """True iff text is a valid YYYY-MM-DDTHH:MM:SS.mmmZ timestamp."""
+    if not isinstance(text, str) or len(text) != 24:
+        return False
+    if (text[4] != "-" or text[7] != "-" or text[10] != "T"
+            or text[13] != ":" or text[16] != ":" or text[19] != "."
+            or text[23] != "Z"):
+        return False
+    try:
+        year = int(text[0:4]); month = int(text[5:7]); day = int(text[8:10])
+        hour = int(text[11:13]); minute = int(text[14:16]); second = int(text[17:19])
+        int(text[20:23])
+    except ValueError:
+        return False
+    if not (1 <= month <= 12 and hour < 24 and minute < 60 and second < 60):
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    dim = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    return 1 <= day <= dim[month - 1]
 
 
 def _dialect_of(headers: Optional[Mapping]) -> str:
@@ -46,6 +70,61 @@ def _dialect_of(headers: Optional[Mapping]) -> str:
     return "opcua_json"
 
 
+def _fast_opcua_message(body, headers, protocol, next_seq):
+    """표준 opcua_json 형상 전용 빠른 경로. 조건이 하나라도 어긋나면
+    None을 돌려줘 일반 경로(방어 검증 포함)가 처리하게 한다."""
+    from app.services.gateway_ingest.normalize import (
+        EQUIPMENT_ID_RE, SIGNAL_ID_RE)
+
+    if _dialect_of(headers) != "opcua_json":
+        return None
+    node = body.get("Node")
+    if not isinstance(node, Mapping):
+        return None
+    equipment_id = body.get("EquipmentId")
+    if not isinstance(equipment_id, str) or not EQUIPMENT_ID_RE.match(equipment_id):
+        return None
+    equipment_type = body.get("EquipmentType")
+    if not isinstance(equipment_type, str) or not equipment_type:
+        return None
+    signal_id = node.get("SignalId")
+    if not isinstance(signal_id, str) or not signal_id or not SIGNAL_ID_RE.match(signal_id):
+        return None
+    value = node.get("Value")
+    if value is None or not isinstance(value, (bool, int, float, str)):
+        return None
+    if "EngineeringUnits" not in node:
+        unit = ""
+    else:
+        unit = node.get("EngineeringUnits")
+        if not isinstance(unit, str) or len(unit) > _MAX_UNIT_LEN:
+            return None
+    ts = node.get("SourceTimestamp")
+    if not _canonical_ms_z(ts):
+        return None
+    code = node.get("StatusCode")
+    text = code.strip().lower() if isinstance(code, str) else ""
+    quality = "GOOD" if text == "good" else ("BAD" if text == "bad" else "UNCERTAIN")
+    raw_mid = body.get("MessageId")
+    sender_id = raw_mid.strip() if isinstance(raw_mid, str) and raw_mid.strip() else None
+    if sender_id:
+        message_id = sender_id
+    else:
+        message_id = f"{equipment_id}:{signal_id}:{next_seq(equipment_id, signal_id)}"
+    return {
+        "message_id": message_id,
+        "equipment_id": equipment_id,
+        "equipment_type": equipment_type,
+        "signal_id": signal_id,
+        "value": value,
+        "unit": unit,
+        "quality": quality,
+        "event_time": ts,
+        "sequence": next_seq(equipment_id, signal_id),
+        "source": "RECEIVER2",
+    }
+
+
 def signal_to_message(body: Any, headers: Optional[Mapping],
                       protocol: str,
                       next_seq: Callable[[str, str], int]) -> Optional[dict]:
@@ -53,6 +132,9 @@ def signal_to_message(body: Any, headers: Optional[Mapping],
     try:
         if not isinstance(body, Mapping):
             return None
+        fast = _fast_opcua_message(body, headers, protocol, next_seq)
+        if fast is not None:
+            return fast
         from app.services.gateway_ingest.dialects import get_dialect
         from app.services.gateway_ingest.types import RawGatewayMessage
 

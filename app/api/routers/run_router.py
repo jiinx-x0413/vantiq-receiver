@@ -192,8 +192,8 @@ def run_checks():
         out["results_dir"] = {"writable": False,
                               "error": f"{type(exc).__name__}: {exc}"}
 
-    sender = os.getenv("SENDER", "192.168.0.11")
-    edge = os.getenv("EDGE", "192.168.0.13")
+    sender = os.getenv("SENDER", "192.168.0.169")
+    edge = os.getenv("EDGE", "192.168.0.150")
     ingest_url = (os.getenv("PRODUCT_INGEST_URL", "")
                   or "http://127.0.0.1:3000/api/ingest")
     parsed = urlparse(ingest_url)

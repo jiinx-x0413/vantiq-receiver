@@ -105,6 +105,23 @@ def coerce_gateway_value(value: Any) -> Any:
     raise NormalizeError(f"bad Value type: {type(value).__name__}")
 
 
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=65536)
+def _iso_text_to_ms(text: str) -> Optional[int]:
+    try:
+        t = text
+        if t.endswith(("Z", "z")):
+            t = t[:-1] + "+00:00"
+        moment = datetime.fromisoformat(t)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return int(moment.timestamp() * 1000)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 def parse_source_timestamp(value: Any, fallback_ms: int) -> int:
     """Parse an RFC3339 SourceTimestamp to epoch-ms; fallback on failure."""
     try:
@@ -113,13 +130,9 @@ def parse_source_timestamp(value: Any, fallback_ms: int) -> int:
         if isinstance(value, (int, float)):
             return int(value)
         if isinstance(value, str) and value.strip():
-            text = value.strip()
-            if text.endswith(("Z", "z")):
-                text = text[:-1] + "+00:00"
-            moment = datetime.fromisoformat(text)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return int(moment.timestamp() * 1000)
+            parsed = _iso_text_to_ms(value.strip())
+            if parsed is not None:
+                return parsed
     except (ValueError, TypeError, OverflowError):
         pass
     return int(fallback_ms)

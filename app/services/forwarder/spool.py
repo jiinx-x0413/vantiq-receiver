@@ -18,6 +18,7 @@ a WAL read connection. All public methods are thread-safe.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -69,7 +70,12 @@ class Spool:
         conn = sqlite3.connect(self._path, check_same_thread=False,
                                timeout=30.0)
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
+        # FULL(기본): 커밋마다 fsync. NORMAL: 프로세스 크래시는 견디지만
+        # 전원 단절 시 최근 커밋을 잃을 수 있다. 고속 단계에서 처리량 우선 시 사용.
+        sync = str(os.getenv("RECEIVER_SPOOL_SYNC", "FULL") or "FULL").upper()
+        if sync not in ("FULL", "NORMAL"):
+            sync = "FULL"
+        conn.execute(f"PRAGMA synchronous={sync}")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
