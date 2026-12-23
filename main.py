@@ -23,6 +23,30 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
+
+def _load_dotenv_setdefault(env_path=None) -> None:
+    """repo 루트 .env를 환경변수로 읽는다 (실제 환경변수가 우선).
+
+    run.bat이 이미 export하므로 그 경로에서는 no-op이고, `python main.py`
+    직접 실행 시에도 SENDER/KAFKA_CLIENT 등이 .env 기준으로 잡히게 한다.
+    """
+    path = Path(env_path) if env_path else Path(__file__).resolve().parent / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except Exception:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key and key not in _os.environ:
+            _os.environ[key] = value.strip()
+
+
+_load_dotenv_setdefault()
+
 logging.basicConfig(
     level=getattr(logging,
                   (_os.getenv("LOG_LEVEL", "INFO") or "INFO").upper(),

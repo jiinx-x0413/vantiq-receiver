@@ -163,7 +163,8 @@ class KafkaLane:
             group_id=os.getenv("RECEIVER_KAFKA_GROUP",
                                "vantiq-receiver-fwd"),
             request_timeout_ms=10000,
-            api_version_auto_timeout_ms=5000,
+            # api_version_auto_timeout_ms는 설치된 kafka-python(3.0.x)이
+            # 모르는 설정이라 빼지 않으면 lane이 시작 즉시 죽는다(기본값과 동일).
         )
         try:
             parts: list = []
