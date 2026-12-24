@@ -122,6 +122,167 @@ def _mqtt_clean_session() -> bool:
             or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _kafka_procs() -> int:
+    """Kafka 소비 워커 프로세스 수 (기본 6, 1이면 인프로세스 단일 스레드)."""
+    try:
+        n = int(os.getenv("RECEIVER_KAFKA_PROCS", "6") or 6)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(n, 16))
+
+
+def _mqtt_worker_enabled() -> bool:
+    """MQTT 전용 워커 프로세스 사용 여부 (기본 켜짐, =0 이면 인프로세스)."""
+    return (os.getenv("RECEIVER_MQTT_WORKER_PROCESS", "1")
+            or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _split_partitions(parts: list, n: int) -> list:
+    """파티션 목록을 워커 수만큼 라운드로빈으로 나눈 부분집합 리스트."""
+    n = max(1, int(n or 1))
+    return [parts[i::n] for i in range(n)]
+
+
+def _parse_confluent_record(m):
+    """confluent 레코드 → rec dict. 독 레코드는 None, 예외는 호출자가 처리."""
+    headers = {}
+    for item in (m.headers() or []):
+        try:
+            k, v = item
+            headers[str(k)] = (
+                v.decode("utf-8") if isinstance(
+                    v, (bytes, bytearray)) else v)
+        except Exception:
+            continue
+    key = m.key()
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8")
+        except Exception:
+            key = str(key)
+    body = _parse_json_bytes(m.value())
+    if body is None:
+        return None
+    topic = m.topic()
+    if isinstance(topic, (bytes, bytearray)):
+        topic = topic.decode("utf-8", "ignore")
+    try:
+        _sent_ms = m.timestamp()[1]
+    except Exception:
+        _sent_ms = None
+    return {"transport": "kafka", "topic": topic,
+            "key": key, "headers": headers,
+            "body": body,
+            "partition": m.partition(),
+            "offset": m.offset(),
+            "sent_at_ms": _sent_ms}
+
+
+def _kafka_worker_main(cfg, out_q, ack_conn) -> None:
+    """Kafka 소비 워커 프로세스: 담당 파티션만 읽어 배치로 메인에 넘긴다.
+
+    오프셋 확정은 메인의 스풀 커밋 ACK를 받은 뒤에만 한다 (연속된
+    시퀀스까지만 커밋). 파싱 실패(독)는 로그를 남기고 오프셋에
+    포함해 함께 확정한다.
+    """
+    wid = cfg["worker_id"]
+    try:
+        from confluent_kafka import Consumer, TopicPartition
+    except Exception as exc:  # pragma: no cover - import failure path
+        out_q.put(("fatal", wid, f"{type(exc).__name__}: {exc}"))
+        return
+    consumer = Consumer({
+        "bootstrap.servers": cfg["host"],
+        "enable.auto.commit": False,
+        "group.id": cfg["group_id"],
+    })
+    parts = [TopicPartition(t, p) for t, p in cfg["partitions"]]
+    committed = {}
+    if not cfg.get("start_at_end"):
+        try:
+            committed = {(c.topic, c.partition): c.offset
+                         for c in consumer.committed(parts, timeout=5.0)}
+        except Exception:
+            committed = {}
+    for tp in parts:
+        start = committed.get((tp.topic, tp.partition), -1)
+        if start is not None and start >= 0:
+            tp.offset = int(start)
+        else:
+            # -1(OFFSET_END) 센티넬은 첫 fetch 때 해석돼 그 사이에 도착한
+            # 메시지를 건너뛸 수 있다. 절댓값 high로 고정한다.
+            try:
+                _lo, high = consumer.get_watermark_offsets(tp, timeout=5.0)
+                tp.offset = int(high)
+            except Exception:
+                tp.offset = -1
+    consumer.assign(parts)
+    out_q.put(("ready", wid))
+
+    seq = 0
+    pending: dict = {}
+    acked: set = set()
+    next_commit = 0
+
+    def drain_acks():
+        nonlocal next_commit
+        while ack_conn.poll(0):
+            try:
+                aseq, ok = ack_conn.recv()
+            except EOFError:
+                return
+            if ok:
+                acked.add(aseq)
+            while next_commit in acked:
+                offs = pending.pop(next_commit, [])
+                if offs:
+                    try:
+                        consumer.commit(
+                            offsets=[TopicPartition(t, p, o + 1)
+                                     for t, p, o in offs],
+                            async_=False)
+                    except Exception:
+                        pass
+                acked.discard(next_commit)
+                next_commit += 1
+
+    while True:
+        try:
+            msgs = consumer.consume(1000, 0.5)
+        except Exception:
+            drain_acks()
+            continue
+        drain_acks()
+        items = []
+        metas = []
+        for m in msgs:
+            if m is None:
+                continue
+            try:
+                if m.error() is not None:
+                    continue
+            except Exception:
+                pass
+            metas.append((m.topic(), m.partition(), m.offset()))
+            try:
+                rec = _parse_confluent_record(m)
+            except Exception as exc:
+                log.warning("kafka worker %s parse failed (consuming): %s: %s",
+                            wid, type(exc).__name__, exc)
+                continue
+            if rec is None:
+                log.warning("kafka worker %s unparseable record %s/%s@%s (dlq)",
+                            wid, m.topic(), m.partition(), m.offset())
+                continue
+            items.append(rec)
+        if metas:
+            out_q.put((wid, seq, items, metas))
+            pending[seq] = metas
+            seq += 1
+            drain_acks()
+    # unreachable: 부모가 terminate 한다
+
+
 # --------------------------------------------------------------------------
 # Kafka lane (동기 스레드)
 # --------------------------------------------------------------------------
@@ -148,16 +309,140 @@ class KafkaLane:
         self.errors = 0
         self._stop = threading.Event()
         self._thread = None
+        self._mp_procs_list: list = []
+        self._mp_conns: dict = {}
+        self._mp_out_q = None
+        self._mp_ready_ids: set = set()
+        self._mp_total = 0
 
     def start(self) -> None:
+        if _kafka_procs() > 1 and self._on_batch is not None:
+            try:
+                if self._start_mp(_kafka_procs()):
+                    self._thread = threading.Thread(
+                        target=self._run_mp_intake, daemon=True,
+                        name=f"lane-{self.name}-intake")
+                    self._thread.start()
+                    return
+            except Exception as exc:
+                log.warning("kafka lane %s mp start failed, in-process fallback: %s",
+                            self.name, exc)
+                self._stop_mp()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"lane-{self.name}")
         self._thread.start()
+
+    def _stop_mp(self) -> None:
+        procs = self._mp_procs_list
+        self._mp_procs_list = []
+        self._mp_conns = {}
+        for proc, _conn in procs:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+        for proc, _conn in procs:
+            try:
+                proc.join(timeout=3.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=2.0)
+            except Exception:
+                pass
+
+    def _start_mp(self, n: int) -> bool:
+        """파티션을 나눠 워커 프로세스를 띄운다. 실패하면 False (폴백)."""
+        import multiprocessing as _mp
+
+        from confluent_kafka import Consumer, TopicPartition  # noqa: F401
+
+        group_id = os.getenv("RECEIVER_KAFKA_GROUP", "vantiq-receiver-fwd")
+        tmp = Consumer({"bootstrap.servers": self.host,
+                        "group.id": group_id + "-probe",
+                        "enable.auto.commit": False})
+        parts_all: list = []
+        try:
+            for t in self.topics:
+                try:
+                    meta = tmp.list_topics(topic=t, timeout=5.0)
+                    plist = sorted(meta.topics[t].partitions.keys())
+                except Exception:
+                    plist = []
+                if not plist:
+                    plist = [0, 1, 2]
+                parts_all.extend((t, p) for p in plist)
+        finally:
+            tmp.close()
+        if not parts_all:
+            return False
+        ctx = _mp.get_context("spawn")
+        out_q = ctx.Queue()
+        subsets = [s for s in _split_partitions(parts_all, n) if s]
+        for wid, subset in enumerate(subsets):
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            cfg = {"host": self.host, "group_id": group_id,
+                   "start_at_end": _kafka_start_at_end(),
+                   "worker_id": wid, "partitions": subset}
+            proc = ctx.Process(target=_kafka_worker_main,
+                               args=(cfg, out_q, child_conn), daemon=True)
+            proc.start()
+            self._mp_procs_list.append((proc, parent_conn))
+            self._mp_conns[wid] = parent_conn
+        if not self._mp_procs_list:
+            return False
+        self._mp_out_q = out_q
+        self._mp_total = len(self._mp_procs_list)
+        self._mp_ready_ids = set()
+        log.info("kafka lane %s mp workers=%d partitions=%d",
+                 self.name, self._mp_total, len(parts_all))
+        return True
+
+    def _run_mp_intake(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._mp_out_q.get(timeout=0.5)
+            except Exception:
+                if self._mp_procs_list and all(
+                        not p.is_alive() for p, _c in self._mp_procs_list):
+                    log.error("kafka lane %s all mp workers died", self.name)
+                    break
+                continue
+            kind = item[0]
+            if kind == "ready":
+                self._mp_ready_ids.add(item[1])
+                if len(self._mp_ready_ids) >= self._mp_total:
+                    self.ready.set()
+                    log.info("kafka lane %s ready (%d workers)",
+                             self.name, self._mp_total)
+                continue
+            if kind == "fatal":
+                self.errors += 1
+                log.error("kafka lane %s worker %s fatal: %s",
+                          self.name, item[1], item[2])
+                continue
+            wid, seq, recs, _metas = item
+            self.received += len(recs)
+            try:
+                oks = self._on_batch(recs)
+                ok_all = all(oks)
+            except Exception as exc:
+                self.errors += 1
+                log.warning("kafka lane %s batch submit failed: %s: %s",
+                            self.name, type(exc).__name__, exc)
+                ok_all = False
+            conn = self._mp_conns.get(wid)
+            if conn is not None:
+                try:
+                    conn.send((seq, ok_all))
+                except Exception:
+                    pass
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
+        self._stop_mp()
 
     def _run(self) -> None:
         try:
@@ -468,52 +753,170 @@ class KafkaLane:
 
     def _parse_confluent(self, m):
         try:
-            headers = {}
-            for item in (m.headers() or []):
-                try:
-                    k, v = item
-                    headers[str(k)] = (
-                        v.decode("utf-8") if isinstance(
-                            v, (bytes, bytearray)) else v)
-                except Exception:
-                    continue
-            key = m.key()
-            if isinstance(key, (bytes, bytearray)):
-                try:
-                    key = bytes(key).decode("utf-8")
-                except Exception:
-                    key = str(key)
-            body = _parse_json_bytes(m.value())
-            if body is None:
-                self.errors += 1
-                log.warning("kafka lane %s unparseable record %s/%s@%s (dlq)",
-                            self.name, m.topic(), m.partition(), m.offset())
-                if self._on_parse_error is not None:
-                    try:
-                        self._on_parse_error(
-                            m.topic(), m.value(), "unparseable JSON record")
-                    except Exception:
-                        pass
-                return True
-            topic = m.topic()
-            if isinstance(topic, (bytes, bytearray)):
-                topic = topic.decode("utf-8", "ignore")
-            self.received += 1
-            try:
-                _sent_ms = m.timestamp()[1]
-            except Exception:
-                _sent_ms = None
-            return {"transport": "kafka", "topic": topic,
-                    "key": key, "headers": headers,
-                    "body": body,
-                    "partition": m.partition(),
-                    "offset": m.offset(),
-                    "sent_at_ms": _sent_ms}
+            rec = _parse_confluent_record(m)
         except Exception as exc:
             self.errors += 1
             log.warning("kafka lane %s record handling failed (offset held): %s: %s",
                         self.name, type(exc).__name__, exc)
             return False
+        if rec is None:
+            self.errors += 1
+            log.warning("kafka lane %s unparseable record %s/%s@%s (dlq)",
+                        self.name, m.topic(), m.partition(), m.offset())
+            if self._on_parse_error is not None:
+                try:
+                    self._on_parse_error(
+                        m.topic(), m.value(), "unparseable JSON record")
+                except Exception:
+                    pass
+            return True
+        self.received += 1
+        return rec
+
+
+def _mqtt_worker_main(cfg, out_q, ack_conn) -> None:
+    """MQTT 전용 워커 프로세스: 네트워크 스레드와 배치 워커를 소유한다.
+
+    메인 프로세스로 배치(records)를 넘기고, 스풀 커밋 ACK를 받은 뒤에만
+    PUBACK를 보낸다 (수동 ACK). manual_ack를 지원하지 않는 paho면
+    인박스 done 이벤트 대기 방식으로 폴백한다.
+    """
+    import paho.mqtt.client as mqtt
+
+    inbox: queue.Queue = queue.Queue(maxsize=100000)
+    client = None
+    manual = False
+    # MQTT5는 생성자에 clean_session을 받지 않는다 (connect의 clean_start로 결정).
+    for proto, with_clean in ((mqtt.MQTTv5, False), (mqtt.MQTTv311, True)):
+        for use_manual in (True, False):
+            kw = dict(protocol=proto)
+            if with_clean:
+                kw["clean_session"] = cfg["clean_session"]
+            if use_manual:
+                kw["manual_ack"] = True
+            try:
+                try:
+                    client = mqtt.Client(
+                        mqtt.CallbackAPIVersion.VERSION2, cfg["client_id"], **kw)
+                except Exception:
+                    client = mqtt.Client(cfg["client_id"], **kw)
+                manual = use_manual
+                break
+            except Exception:
+                client = None
+                continue
+        if client is not None:
+            break
+    if client is None:
+        out_q.put(("fatal", "no mqtt client"))
+        return
+    if manual:
+        try:
+            client.max_inflight_messages_set(1000)
+        except Exception:
+            pass
+
+    def _ack(mid, qos):
+        if manual and mid is not None and int(qos or 0) >= 1:
+            try:
+                client.ack(mid, int(qos))
+            except Exception:
+                pass
+
+    def on_message(cl, userdata, msg):
+        topic = msg.topic
+        if isinstance(topic, (bytes, bytearray)):
+            topic = bytes(topic).decode("utf-8", "ignore")
+        props: dict = {}
+        user = getattr(getattr(msg, "properties", None), "UserProperty", None)
+        if isinstance(user, dict):
+            props = dict(user)
+        elif isinstance(user, (list, tuple)):
+            for item in user:
+                try:
+                    k, v = item
+                    props[str(k)] = v
+                except Exception:
+                    continue
+        body = _parse_json_bytes(msg.payload)
+        if body is None:
+            log.warning("mqtt worker unparseable message on %s (dlq)", topic)
+            _ack(getattr(msg, "mid", None), getattr(msg, "qos", 1))
+            return
+        rec = {"transport": "mqtt", "topic": topic, "key": None,
+               "headers": props, "body": body,
+               "_mid": getattr(msg, "mid", None),
+               "_qos": getattr(msg, "qos", 1),
+               "_done": threading.Event()}
+        while True:
+            try:
+                inbox.put(rec, timeout=1.0)
+                break
+            except queue.Full:
+                continue
+        if not manual:
+            rec["_done"].wait(timeout=25.0)
+
+    def on_connect(cl, userdata, flags, rc, *args):
+        try:
+            cl.subscribe(cfg["topic_filter"], qos=1)
+        except Exception:
+            pass
+
+    def on_subscribe(cl, userdata, mid, *args):
+        out_q.put(("ready",))
+
+    def worker():
+        seq = 0
+        while True:
+            try:
+                first = inbox.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            batch = [first]
+            while len(batch) < 500:
+                try:
+                    batch.append(inbox.get_nowait())
+                except queue.Empty:
+                    break
+            recs = [{"transport": "mqtt", "topic": r["topic"], "key": None,
+                     "headers": r["headers"], "body": r["body"],
+                     "sent_at_ms": None} for r in batch]
+            metas = [(r.get("_mid"), r.get("_qos")) for r in batch]
+            out_q.put(("batch", seq, recs, metas))
+            if manual:
+                try:
+                    _aseq, oks = ack_conn.recv()
+                except EOFError:
+                    return
+                for (mid, qos), ok in zip(metas, oks or []):
+                    if ok:
+                        _ack(mid, qos)
+            else:
+                for r in batch:
+                    r["_done"].set()
+            seq += 1
+            for _r in batch:
+                try:
+                    inbox.task_done()
+                except Exception:
+                    pass
+
+    client.on_message = on_message
+    client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
+    threading.Thread(target=worker, daemon=True,
+                     name="mqtt-worker-batch").start()
+    while True:
+        try:
+            try:
+                client.connect(cfg["host"], cfg["port"], keepalive=30,
+                               clean_start=bool(cfg["clean_session"]))
+            except TypeError:
+                client.connect(cfg["host"], cfg["port"], keepalive=30)
+            client.loop_forever()
+        except Exception:
+            time.sleep(3.0)
 
 
 # --------------------------------------------------------------------------
@@ -542,14 +945,105 @@ class MqttLane:
         self._worker = None
         self._manual_ack = False
         self.dropped_queue_full = 0
+        self._mp_proc = None
+        self._mp_out_q = None
+        self._mp_ack_conn = None
 
     def start(self) -> None:
+        if _mqtt_worker_enabled():
+            try:
+                if self._start_mp():
+                    self._worker = threading.Thread(
+                        target=self._run_mp_intake, daemon=True,
+                        name=f"lane-{self.name}-intake")
+                    self._worker.start()
+                    return
+            except Exception as exc:
+                log.warning("mqtt lane %s mp start failed, in-process fallback: %s",
+                            self.name, exc)
+                self._stop_mp()
         self._worker = threading.Thread(
             target=self._worker_loop, daemon=True,
             name=f"lane-{self.name}-worker")
         self._worker.start()
         threading.Thread(target=self._run, daemon=True,
                          name=f"lane-{self.name}").start()
+
+    def _start_mp(self) -> bool:
+        import multiprocessing as _mp
+
+        ctx = _mp.get_context("spawn")
+        out_q = ctx.Queue()
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        cfg = {"host": self.host, "port": self.port,
+               "topic_filter": self.filter,
+               "client_id": os.getenv(
+                   "RECEIVER_MQTT_CLIENT_ID", "vantiq-receiver-fwd-mqtt"),
+               "clean_session": _mqtt_clean_session()}
+        proc = ctx.Process(target=_mqtt_worker_main,
+                           args=(cfg, out_q, child_conn), daemon=True)
+        proc.start()
+        self._mp_proc = proc
+        self._mp_out_q = out_q
+        self._mp_ack_conn = parent_conn
+        log.info("mqtt lane %s worker process=%s", self.name, proc.pid)
+        return True
+
+    def _stop_mp(self) -> None:
+        proc = self._mp_proc
+        self._mp_proc = None
+        self._mp_out_q = None
+        self._mp_ack_conn = None
+        if proc is None:
+            return
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.join(timeout=3.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2.0)
+        except Exception:
+            pass
+
+    def _run_mp_intake(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._mp_out_q.get(timeout=0.5)
+            except Exception:
+                if self._mp_proc is not None and not self._mp_proc.is_alive():
+                    log.error("mqtt lane %s worker died", self.name)
+                    break
+                continue
+            if item[0] == "ready":
+                self.ready.set()
+                log.info("mqtt lane %s SUBACK ok (filter=%s)",
+                         self.name, self.filter)
+                continue
+            if item[0] == "fatal":
+                self.errors += 1
+                log.error("mqtt lane %s worker fatal: %s", self.name, item[1])
+                continue
+            _kind, seq, recs, _metas = item
+            self.received += len(recs)
+            try:
+                if self._on_batch is not None:
+                    oks = self._on_batch(recs)
+                else:
+                    oks = [bool(self._cb(r)) for r in recs]
+            except Exception as exc:
+                self.errors += 1
+                log.warning("mqtt lane %s batch handling failed: %s: %s",
+                            self.name, type(exc).__name__, exc)
+                oks = [False] * len(recs)
+            if self._mp_ack_conn is not None:
+                try:
+                    self._mp_ack_conn.send((seq, [bool(o) for o in oks]))
+                except Exception:
+                    pass
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
@@ -563,6 +1057,7 @@ class MqttLane:
                 self._worker.join(timeout=max(float(timeout or 0.0), 0.0))
         except Exception:
             pass
+        self._stop_mp()
 
     def _worker_loop(self) -> None:
         while not self._stop.is_set() or not self._inbox.empty():
@@ -628,7 +1123,10 @@ class MqttLane:
             if proto is None:
                 continue
             for use_manual in (True, False):
-                kw = dict(protocol=proto, clean_session=clean)
+                # MQTT5 생성자는 clean_session을 받지 않는다 (clean_start로 결정).
+                kw = dict(protocol=proto)
+                if proto != getattr(mqtt, "MQTTv5", None):
+                    kw["clean_session"] = clean
                 if use_manual:
                     kw["manual_ack"] = True
                 try:
