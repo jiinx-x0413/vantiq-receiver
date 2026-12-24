@@ -43,10 +43,29 @@ def _utc_now_iso() -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
 
 
-def _httpx_poster(url: str, payload: dict, headers: dict) -> int:
-    import httpx
+_httpx_client: Any = None
+_httpx_client_lock = threading.Lock()
 
-    resp = httpx.post(url, json=payload, headers=headers, timeout=10.0)
+
+def _shared_httpx_client():
+    """송신 스레드들이 공유하는 httpx 클라이언트 (건별 생성 금지).
+
+    httpx.post()는 호출마다 Client와 SSL 컨텍스트(CA 번들 파싱)를 새로
+    만들어 건당 수십 ms를 낭비한다 — 프로파일에서 ssl.create_default_context가
+    최상위 leaf였다. httpx.Client는 스레드 안전하다.
+    """
+    global _httpx_client
+    if _httpx_client is None:
+        with _httpx_client_lock:
+            if _httpx_client is None:
+                import httpx
+
+                _httpx_client = httpx.Client(timeout=10.0)
+    return _httpx_client
+
+
+def _httpx_poster(url: str, payload: dict, headers: dict) -> int:
+    resp = _shared_httpx_client().post(url, json=payload, headers=headers)
     return int(resp.status_code)
 
 
