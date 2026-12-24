@@ -166,6 +166,142 @@ app.mount("/", build_gateway_app(_gateway_submit,
                                  submit_report=_report_submit))
 
 
+# ---------------------------------------------------------------------------
+# REST 게이트웨이 전용 프로세스 (RECEIVER_REST_WORKER_PROCESS=1 기본값)
+#
+# HTTP 수신 + 정규화 펌프를 메인 프로세스 밖에서 돌린다. 메인 프로세스의
+# Kafka/MQTT 제출 스레드들과 GIL을 두고 경합하면 REST 응답이 밀려
+# 송신측 설비별 순차 전송 페이스가 무너지므로 분리한다. 완성된 항목만
+# 큐로 넘기고, 실제 스풀 커밋은 메인의 REST 인테이크 스레드가 한다.
+# ---------------------------------------------------------------------------
+import threading as _threading
+
+_log = logging.getLogger("receiver.restgateway")
+_rest_stop = _threading.Event()
+
+
+def _gateway_worker_main(out_q, rest1_port, rest2_port) -> None:
+    """REST 게이트웨이 워커 프로세스 진입점 (spawn 대상)."""
+    import asyncio as _asyncio
+    import queue as _queue
+    import time as _time
+
+    import uvicorn as _uv
+    from fastapi import FastAPI as _FastAPI
+
+    from app.services.gateway_ingest.ingress_service import (
+        GatewayIngressService,
+    )
+    from app.services.gateway_ingest.types import BackpressureFull
+
+    def _put(item) -> None:
+        try:
+            out_q.put_nowait(item)
+        except _queue.Full:
+            raise BackpressureFull("rest ingress queue full") from None
+
+    def _publish(point) -> None:
+        stream = getattr(point, "stream", None)
+        _put(("point", {
+            "equipment_id": getattr(stream, "equipment_id", None),
+            "signal_id": getattr(stream, "signal_id", None),
+            "equipment_type": getattr(point, "equipment_type", ""),
+            "event_time": getattr(point, "event_time", 0),
+            "message_id": getattr(point, "message_id", ""),
+            "value": getattr(point, "value", None),
+            "unit": getattr(point, "unit", ""),
+            "source": getattr(point, "source", ""),
+        }))
+
+    ingress = GatewayIngressService(
+        publish=_publish, epoch_base=int(_time.time() * 1000))
+
+    async def _submit(raw) -> None:
+        doc = getattr(raw, "decoded", None)
+        headers = dict(getattr(raw, "headers", None) or {})
+        protocol = str(getattr(raw, "protocol", "REST") or "REST").upper()
+        # fast-path (main._gateway_submit와 동일 판정): 원형 그대로 큐로 넘긴다.
+        if isinstance(doc, dict) and "Body" not in doc \
+                and "EquipmentId" in doc and "Node" in doc:
+            body = doc
+            if body.get("RunId") and "run-id" not in headers \
+                    and "X-Run-Id" not in headers:
+                headers["run-id"] = body["RunId"]
+            _put(("signal", body, headers, protocol))
+            return
+        if isinstance(doc, dict) and isinstance(doc.get("Body"), dict):
+            _put(("signal", doc["Body"], headers, protocol))
+            return
+        await ingress.submit(raw)
+
+    async def _report(item) -> None:
+        body = item.get("body", {}) if isinstance(item, dict) else {}
+        headers = item.get("headers", {}) if isinstance(item, dict) else {}
+        _put(("report", body, headers))
+
+    gw_app = _FastAPI()
+    gw_app.mount("/", build_gateway_app(_submit, submit_report=_report))
+
+    async def _serve() -> None:
+        await ingress.start()
+        servers = []
+        for port in dict.fromkeys((int(rest1_port), int(rest2_port))):
+            cfg = _uv.Config(gw_app, host="0.0.0.0", port=port,
+                             log_level="warning", timeout_keep_alive=65)
+            servers.append(_uv.Server(cfg))
+        try:
+            await _asyncio.gather(*(s.serve() for s in servers))
+        finally:
+            await ingress.stop()
+
+    try:
+        _asyncio.run(_serve())
+    except KeyboardInterrupt:
+        pass
+
+
+def _point_from_dict(d: dict):
+    from types import SimpleNamespace as _NS
+
+    return _NS(
+        stream=_NS(equipment_id=d.get("equipment_id"),
+                   signal_id=d.get("signal_id")),
+        equipment_type=d.get("equipment_type", ""),
+        process_zone="",
+        event_time=d.get("event_time", 0),
+        message_id=d.get("message_id", ""),
+        value=d.get("value"),
+        unit=d.get("unit", ""),
+        source=d.get("source", ""),
+    )
+
+
+def _rest_intake_loop(out_q) -> None:
+    """메인 프로세스 REST 인테이크: 큐 항목을 forwarder에 제출한다."""
+    comp = get_composition()
+    while comp.forwarder is None and not _rest_stop.is_set():
+        _rest_stop.wait(0.1)
+    while not _rest_stop.is_set():
+        try:
+            item = out_q.get(timeout=0.5)
+        except Exception:
+            continue
+        try:
+            fwd = comp.forwarder
+            if fwd is None:
+                continue
+            kind = item[0]
+            if kind == "signal":
+                fwd.submit_signal(item[1], item[2], item[3])
+            elif kind == "report":
+                fwd.submit_report(item[1], item[2], "REST")
+            elif kind == "point":
+                comp._forward_point(_point_from_dict(item[1]))
+        except Exception as exc:
+            _log.warning("rest intake item failed: %s: %s",
+                         type(exc).__name__, exc)
+
+
 def _ports() -> tuple:
     """(rest1_port, rest1_bind, rest2_port, rest2_bind, ctl_port, ctl_bind)."""
     import json as _json
@@ -193,7 +329,37 @@ def serve_all() -> None:
     import uvicorn as _uv
 
     rest1, bind1, rest2, bind2, ctl, bindc = _ports()
-    targets = [(bind1, rest1), (bind2, rest2), (bindc, ctl)]
+    # REST 게이트웨이 전용 프로세스 (기본값 on, RECEIVER_REST_WORKER_PROCESS=0이면
+    # 종전대로 같은 프로세스의 스레드 서버가 REST 포트를 연다).
+    rest_proc_on = (_os.getenv("RECEIVER_REST_WORKER_PROCESS", "1")
+                    or "1").strip().lower() not in ("0", "false", "no", "off")
+    gw_proc = None
+    gw_ctx = None
+    rest_q = None
+
+    def _spawn_gw():
+        proc = gw_ctx.Process(target=_gateway_worker_main,
+                              args=(rest_q, rest1, rest2), daemon=True)
+        proc.start()
+        _log.info("rest gateway worker process=%s", proc.pid)
+        return proc
+
+    if rest_proc_on:
+        import multiprocessing as _mp
+
+        gw_ctx = _mp.get_context("spawn")
+        rest_q = gw_ctx.Queue(maxsize=100000)
+        _rest_stop.clear()
+        gw_proc = _spawn_gw()
+        try:
+            n_rest = int(_os.getenv("RECEIVER_REST_WORKERS", "2") or 2)
+        except Exception:
+            n_rest = 2
+        for i in range(max(1, n_rest)):
+            _th.Thread(target=_rest_intake_loop, args=(rest_q,),
+                       daemon=True, name=f"rest-intake-{i}").start()
+    targets = ([(bindc, ctl)] if rest_proc_on
+               else [(bind1, rest1), (bind2, rest2), (bindc, ctl)])
     # 같은 포트 중복 제거 (개발 편의)
     seen = []
     for host, port in targets:
@@ -218,6 +384,15 @@ def serve_all() -> None:
         while any(t.is_alive() for t in threads):
             for t in threads:
                 t.join(timeout=0.5)
+            if gw_proc is not None and not gw_proc.is_alive():
+                _log.error("rest gateway worker died (exitcode=%s); "
+                           "respawning", gw_proc.exitcode)
+                try:
+                    gw_proc = _spawn_gw()
+                except Exception as exc:
+                    _log.error("rest gateway respawn failed: %s: %s",
+                               type(exc).__name__, exc)
+                    gw_proc = None
     except KeyboardInterrupt:
         # 서버에 종료를 알리고 워커 스레드들을 제한 시간 안에 정리한다.
         for srv in servers:
@@ -236,6 +411,17 @@ def serve_all() -> None:
             except KeyboardInterrupt:
                 break
     finally:
+        _rest_stop.set()
+        if gw_proc is not None:
+            try:
+                if gw_proc.is_alive():
+                    gw_proc.terminate()
+                gw_proc.join(timeout=3.0)
+                if gw_proc.is_alive():
+                    gw_proc.kill()
+                    gw_proc.join(timeout=2.0)
+            except Exception:
+                pass
         # lifespan 종료가 이미 돌았다면 멱등하게 통과한다 (composition 락+가드).
         try:
             import asyncio as _aio

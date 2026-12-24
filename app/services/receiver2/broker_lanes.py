@@ -783,6 +783,10 @@ def _mqtt_worker_main(cfg, out_q, ack_conn) -> None:
     """
     import paho.mqtt.client as mqtt
 
+    wid = int(cfg.get("worker_id", 0) or 0)
+    share_group = str(cfg.get("share_group") or "")
+    sub_filter = (f"$share/{share_group}/{cfg['topic_filter']}"
+                  if share_group else cfg["topic_filter"])
     inbox: queue.Queue = queue.Queue(maxsize=100000)
     client = None
     manual = False
@@ -808,7 +812,7 @@ def _mqtt_worker_main(cfg, out_q, ack_conn) -> None:
         if client is not None:
             break
     if client is None:
-        out_q.put(("fatal", "no mqtt client"))
+        out_q.put(("fatal", wid, "no mqtt client"))
         return
     if manual:
         try:
@@ -859,12 +863,12 @@ def _mqtt_worker_main(cfg, out_q, ack_conn) -> None:
 
     def on_connect(cl, userdata, flags, rc, *args):
         try:
-            cl.subscribe(cfg["topic_filter"], qos=1)
+            cl.subscribe(sub_filter, qos=1)
         except Exception:
             pass
 
     def on_subscribe(cl, userdata, mid, *args):
-        out_q.put(("ready",))
+        out_q.put(("ready", wid))
 
     def worker():
         seq = 0
@@ -883,7 +887,7 @@ def _mqtt_worker_main(cfg, out_q, ack_conn) -> None:
                      "headers": r["headers"], "body": r["body"],
                      "sent_at_ms": None} for r in batch]
             metas = [(r.get("_mid"), r.get("_qos")) for r in batch]
-            out_q.put(("batch", seq, recs, metas))
+            out_q.put(("batch", wid, seq, recs, metas))
             if manual:
                 try:
                     _aseq, oks = ack_conn.recv()
@@ -945,9 +949,11 @@ class MqttLane:
         self._worker = None
         self._manual_ack = False
         self.dropped_queue_full = 0
-        self._mp_proc = None
+        self._mp_procs_list: list = []
+        self._mp_conns: dict = {}
         self._mp_out_q = None
-        self._mp_ack_conn = None
+        self._mp_total = 0
+        self._mp_ready_ids: set = set()
 
     def start(self) -> None:
         if _mqtt_worker_enabled():
@@ -972,62 +978,90 @@ class MqttLane:
     def _start_mp(self) -> bool:
         import multiprocessing as _mp
 
+        try:
+            n = int(os.getenv("RECEIVER_MQTT_PROCS", "1") or 1)
+        except Exception:
+            n = 1
+        n = max(1, n)
+        base_client_id = os.getenv(
+            "RECEIVER_MQTT_CLIENT_ID", "vantiq-receiver-fwd-mqtt")
+        # 워커가 여럿이면 $share 공유 구독으로 브로커가 각 메시지를
+        # 정확히 한 워커에만 전달한다 (중복 수신 없음). 그룹명은 레인별로
+        # 나눠 시험1/시험2 레인이 서로 간섭하지 않게 한다.
+        share_group = ("".join(
+            ch if (ch.isalnum() or ch in "-_") else "-"
+            for ch in self.name) if n > 1 else "")
         ctx = _mp.get_context("spawn")
         out_q = ctx.Queue()
-        parent_conn, child_conn = ctx.Pipe(duplex=True)
-        cfg = {"host": self.host, "port": self.port,
-               "topic_filter": self.filter,
-               "client_id": os.getenv(
-                   "RECEIVER_MQTT_CLIENT_ID", "vantiq-receiver-fwd-mqtt"),
-               "clean_session": _mqtt_clean_session()}
-        proc = ctx.Process(target=_mqtt_worker_main,
-                           args=(cfg, out_q, child_conn), daemon=True)
-        proc.start()
-        self._mp_proc = proc
+        for wid in range(n):
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            cfg = {"host": self.host, "port": self.port,
+                   "topic_filter": self.filter,
+                   "share_group": share_group,
+                   "worker_id": wid,
+                   "client_id": (f"{base_client_id}-{wid}" if n > 1
+                                 else base_client_id),
+                   "clean_session": _mqtt_clean_session()}
+            proc = ctx.Process(target=_mqtt_worker_main,
+                               args=(cfg, out_q, child_conn), daemon=True)
+            proc.start()
+            self._mp_procs_list.append((proc, parent_conn))
+            self._mp_conns[wid] = parent_conn
+            log.info("mqtt lane %s worker %d process=%s",
+                     self.name, wid, proc.pid)
+        if not self._mp_procs_list:
+            return False
         self._mp_out_q = out_q
-        self._mp_ack_conn = parent_conn
-        log.info("mqtt lane %s worker process=%s", self.name, proc.pid)
+        self._mp_total = len(self._mp_procs_list)
+        self._mp_ready_ids = set()
         return True
 
     def _stop_mp(self) -> None:
-        proc = self._mp_proc
-        self._mp_proc = None
+        procs = self._mp_procs_list
+        self._mp_procs_list = []
+        self._mp_conns = {}
         self._mp_out_q = None
-        self._mp_ack_conn = None
-        if proc is None:
-            return
-        try:
-            if proc.is_alive():
-                proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.join(timeout=3.0)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2.0)
-        except Exception:
-            pass
+        self._mp_total = 0
+        self._mp_ready_ids = set()
+        for proc, _conn in procs:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+        for proc, _conn in procs:
+            try:
+                proc.join(timeout=3.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=2.0)
+            except Exception:
+                pass
 
     def _run_mp_intake(self) -> None:
         while not self._stop.is_set():
             try:
                 item = self._mp_out_q.get(timeout=0.5)
             except Exception:
-                if self._mp_proc is not None and not self._mp_proc.is_alive():
-                    log.error("mqtt lane %s worker died", self.name)
+                if self._mp_procs_list and all(
+                        not p.is_alive() for p, _c in self._mp_procs_list):
+                    log.error("mqtt lane %s all mp workers died", self.name)
                     break
                 continue
-            if item[0] == "ready":
-                self.ready.set()
-                log.info("mqtt lane %s SUBACK ok (filter=%s)",
-                         self.name, self.filter)
+            kind = item[0]
+            if kind == "ready":
+                self._mp_ready_ids.add(item[1])
+                if len(self._mp_ready_ids) >= self._mp_total:
+                    self.ready.set()
+                    log.info("mqtt lane %s SUBACK ok (filter=%s, workers=%d)",
+                             self.name, self.filter, self._mp_total)
                 continue
-            if item[0] == "fatal":
+            if kind == "fatal":
                 self.errors += 1
-                log.error("mqtt lane %s worker fatal: %s", self.name, item[1])
+                log.error("mqtt lane %s worker %s fatal: %s",
+                          self.name, item[1], item[2])
                 continue
-            _kind, seq, recs, _metas = item
+            _kind, wid, seq, recs, _metas = item
             self.received += len(recs)
             try:
                 if self._on_batch is not None:
@@ -1039,9 +1073,10 @@ class MqttLane:
                 log.warning("mqtt lane %s batch handling failed: %s: %s",
                             self.name, type(exc).__name__, exc)
                 oks = [False] * len(recs)
-            if self._mp_ack_conn is not None:
+            conn = self._mp_conns.get(wid)
+            if conn is not None:
                 try:
-                    self._mp_ack_conn.send((seq, [bool(o) for o in oks]))
+                    conn.send((seq, [bool(o) for o in oks]))
                 except Exception:
                     pass
 
