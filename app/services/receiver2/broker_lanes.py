@@ -637,6 +637,13 @@ class MqttLane:
                             mqtt.CallbackAPIVersion.VERSION2, cid, **kw)
                     except Exception:
                         client = mqtt.Client(cid, **kw)
+                    if use_manual:
+                        # 기본 인플라이트 윈도우(20)로는 배치 ACK 주기에 묶여
+                        # 수신이 ~수백 건/s로 제한된다. 브로커 한도(1000)에 맞춰 올린다.
+                        try:
+                            client.max_inflight_messages_set(1000)
+                        except Exception:
+                            pass
                     return client, proto == getattr(mqtt, "MQTTv5", None), use_manual
                 except Exception:
                     continue

@@ -9,7 +9,7 @@ import types
 import pytest
 
 import main as main_mod
-from app.services.receiver2.broker_lanes import KafkaLane
+from app.services.receiver2.broker_lanes import KafkaLane, MqttLane
 
 
 def test_dotenv_setdefault(tmp_path, monkeypatch):
@@ -72,3 +72,33 @@ def test_kafka_python_consumer_kwargs_accepted(monkeypatch):
     lane._run_kafka_python()  # must not raise config error
     assert captured["bootstrap_servers"] == "localhost:9092"
     assert lane.ready.is_set()
+
+
+def test_mqtt_client_manual_ack_and_inflight_window(monkeypatch):
+    calls = {}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            calls["kwargs"] = kwargs
+
+        def max_inflight_messages_set(self, value):
+            calls["inflight"] = value
+
+    fake_client_mod = types.ModuleType("paho.mqtt.client")
+    fake_client_mod.Client = FakeClient
+    fake_client_mod.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
+    fake_client_mod.MQTTv5 = 5
+    fake_client_mod.MQTTv311 = 4
+    fake_mqtt = types.ModuleType("paho.mqtt")
+    fake_mqtt.client = fake_client_mod
+    fake_paho = types.ModuleType("paho")
+    fake_paho.mqtt = fake_mqtt
+    monkeypatch.setitem(sys.modules, "paho", fake_paho)
+    monkeypatch.setitem(sys.modules, "paho.mqtt", fake_mqtt)
+    monkeypatch.setitem(sys.modules, "paho.mqtt.client", fake_client_mod)
+
+    lane = MqttLane("localhost", 1883, "fab/#", lambda rec: True)
+    _client, _is_v5, manual = lane._make_client()
+    assert manual is True
+    assert calls["kwargs"].get("manual_ack") is True
+    assert calls.get("inflight") == 1000
