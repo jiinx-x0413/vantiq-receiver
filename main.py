@@ -54,6 +54,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# sim 배치 POST마다 httpx INFO 줄이 찍혀 콘솔이 도배된다 (DEBUG 요청 시에만 유지).
+if (_os.getenv("LOG_LEVEL", "INFO") or "INFO").upper() != "DEBUG":
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Optional file mirror (run.bat sets RECEIVER_LOG_FILE): the same records
 # still print to the terminal, and also append to the file. Unset = no
